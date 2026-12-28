@@ -89,21 +89,22 @@ Colaboração, comentários, permissões, contas, sincronização, Notion AI, au
 
 ## 3. Viabilidade em Blood 0.0.25
 
-Conferido na documentação, nas issues e no código da tag `v0.0.25`. Nada foi testado em janela real; isso é a fase 0.
+Conferido na documentação, nas issues, no código da tag `v0.0.25` e nos protótipos de `spikes/`. Cada protótipo tem um `RESULTADO.md` com medições e limites.
 
 | Tema | Situação | Decisão |
 |---|---|---|
-| Janela no Linux | Requer `wgpu-native` v29, ausente nesta máquina. O AUR tem 29.0.1.1. | Instalar e validar na fase 0 |
-| `ui` como dependência externa | A issue #229 relata falha de build no Linux. A `v0.0.25` já traz outro mecanismo de link, mas a issue segue aberta. | Testar; se falhar, usar uma cópia de `pkg/ui` no workspace |
-| Acentos (`ç`, `ã`) | O host trata dead keys via xkb compose. Input methods não funcionam no Wayland (#174). | Testar com o layout de teclado real |
-| Texto com vários estilos | Existe layout (`layout_rich`), mas `v.editor` usa uma só fonte. | Construir um editor de blocos próprio |
-| Emoji colorido | Não há sinal de suporte no renderizador de texto do Linux. | Desenhar emoji como imagem |
-| Arrastar | `View.on_drag` existe; alvo de soltura não. | Calcular o alvo pela geometria |
-| Listas longas | `v.list` é virtualizada. | Usar em Table e List |
+| Janela no Linux | Funciona no Hyprland com `wgpu-native` 29.0.1.1. | Exigir a v29 no pacote |
+| `ui` como dependência externa | Compila como dependência `.Blood`; a falha da issue #229 não ocorreu. | Usar a `ui` oficial |
+| Acentos (`ç`, `ã`) | Funcionam com o teclado real, via xkb compose. Input methods não funcionam no Wayland (#174). | Sem ação |
+| Texto com vários estilos | `layout_rich` sustenta estilos, cursor e seleção; `v.editor` usa uma só fonte. Refazer um bloco longo a cada quadro é lento. | Construir um editor próprio, com o layout guardado por bloco |
+| Emoji colorido | O texto do Linux não o desenha. Como imagem funciona em ícones; dentro do texto não foi provado. | Usar Twemoji em PNG, com crédito visível no app |
+| GIF animado | Custa de 5% a 12% de um núcleo. | Animar só a capa da página aberta, com a janela em foco |
+| Arrastar | `View.on_drag` existe; alvo de soltura não. Se o elemento arrastado sai da tela, o gesto acaba sem aviso. | Calcular o alvo pela geometria e prender o gesto ao contêiner da view |
+| Listas longas | `v.list` é virtualizada: 10 mil linhas custam de 1 a 2 ms por quadro. | Usar em Table e List, com a posição da rolagem no estado do app |
 | Soltar arquivos na janela, diálogos de arquivo | Não há no Linux (#166, #171). | Colar caminho ou usar seletor externo |
-| Rolagem horizontal | O Linux não entrega o evento (#687). | Shift + roda e barra arrastável |
+| Rolagem horizontal | O Linux não entrega o evento (#687), e o patch da issue não bastou com um mouse real. | Shift + roda e barra arrastável |
 | Escala fracionada | Texto fica suave (#175). O monitor atual usa escala 1. | Sem ação |
-| SQLite | `bsqlite` tem FTS5, mas não `WITH RECURSIVE`. | Percorrer árvores em memória |
+| SQLite | `bsqlite` tem FTS5, mas não `WITH RECURSIVE`. Emoji não é pesquisável. Após um erro de disco, a nova conexão volta a `synchronous = NORMAL` sem aviso. | Percorrer árvores em memória; reaplicar `FULL` antes de cada gravação |
 | TLS | Não auditado. | Baixar ícones e metadados com o `curl` do sistema |
 
 Blood é pré-alpha e quebra compatibilidade. A versão do compilador fica fixada em `workspace.blood`, e atualizar é uma tarefa separada, nunca misturada com uma feature.
@@ -118,7 +119,7 @@ Blood é pré-alpha e quebra compatibilidade. A versão do compilador fica fixad
 | B. Core em Blood e interface em webview | Editor e emoji prontos | Deixa de ser nativo e exige JavaScript |
 | C. Interface de terminal com `pkg/tui` | Menos risco gráfico | Não comporta Gallery, capas nem o visual do Notion |
 
-A opção A segue. O núcleo não depende da interface, então B continua possível se a fase 0 reprovar `pkg/ui`.
+A opção A segue, sustentada pelos protótipos da fase 0. O núcleo não depende da interface.
 
 ### Pacotes
 
@@ -131,7 +132,7 @@ blotion/
   app/        janela, editor, views e entrada do programa
 ```
 
-`store`, `importer` e `app` dependem de `core`. `core` declara `caps: []`, o que faz o compilador impedir acesso a disco, rede ou relógio.
+`store`, `importer` e `app` dependem de `core`. `core` declara `caps: []`, mas isso não basta para mantê-lo sem I/O: uma função com `needs` ainda usa o acesso de quem a chama. Por isso, nenhuma função pública de `core` declara `needs` de disco, rede ou relógio; datas e ids novos chegam como argumentos.
 
 ### Fluxo de dados
 
@@ -162,7 +163,7 @@ evento -> Msg -> Operação -> core aplica -> store grava em transação
 - Uma linha de database é uma página, como no Notion.
 - A ordem usa chaves fracionárias, então mover um item altera um só registro.
 - Arquivos ficam em `~/.local/share/blotion/assets/`, nomeados por hash. O banco fica ao lado.
-- `synchronous = FULL`, para não perder commits numa queda de energia.
+- `synchronous = FULL`, reaplicado antes de cada transação de gravação, para não perder commits numa queda de energia.
 
 ### Motor de views
 
@@ -212,11 +213,14 @@ Protótipos descartáveis que respondem às dúvidas da seção 3.
 
 **Critério de saída:** itens 1, 2, 3 e 7 funcionam. Se 1 ou 3 falhar sem contorno razoável, a abordagem B volta à mesa antes de qualquer outra fase.
 
+**Resultado:** os sete itens funcionam, com teste manual em janela real. A interface segue com `pkg/ui`. Os limites encontrados estão na seção 3.
+
 ### Fase 1: núcleo e armazenamento
 
 - Tipos de página, bloco, propriedade, valor e view.
 - Operações com inversa e ordem fracionária.
 - Esquema SQLite, migrações, arquivos por hash e backup automático ao abrir.
+- `synchronous = FULL` em toda gravação, inclusive depois de um erro de disco.
 
 **Pronto quando:** testes de propriedade mostram que aplicar e desfazer qualquer operação restaura o estado, e que gravar e reler preserva tudo.
 
@@ -312,7 +316,7 @@ A fase 3 é a de maior risco técnico, e as fases 5 e 6 têm o maior volume de r
 
 | Risco | Mitigação |
 |---|---|
-| `pkg/ui` não servir no Linux | fase 0 com critério de saída; núcleo independente da interface |
+| `pkg/ui` não servir no Linux | base provada na fase 0; núcleo independente da interface |
 | Atualização do Blood quebrar o código | versão fixada; atualização isolada |
 | Perda de dados | transações, `synchronous = FULL`, backups rotativos, exportação aberta; manter o Notion até o fim da fase 8 |
 | Editor crescer sem controle | seleção parcial entre blocos adiada; só os blocos listados |
