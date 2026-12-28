@@ -1,0 +1,165 @@
+namespace interaction.board
+
+pub const COL_W: f32 = 240.0
+pub const STRIDE: f32 = 256.0
+pub const HEADER: f32 = 36.0
+pub const GAP: f32 = 8.0
+
+pub struct Card { pub title: str, pub h: f32 }
+
+pub struct Column { pub name: str, pub cards: Vec<Card> = [], pub scroll: f32 = 0.0 }
+
+/// `at` is a card when it names what is dragged, and the gap before card `at` when it names a destination.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub col: u64, pub at: u64 }
+
+/// The pointer, relative to the board, and the height of the board.
+@derive(Copy)
+pub struct Point { pub x: f32, pub y: f32, pub h: f32 }
+
+@derive(Copy)
+pub struct Drag { pub from: Spot, pub grab_x: f32, pub grab_y: f32, pub now: Point }
+
+pub struct Board { pub cols: Vec<Column> = [], pub drag: Option<Drag> = .None }
+
+/// The top of card `at`, or of the gap after the last card, from the top of the content.
+pub fn Column.top(c: Column, at: u64) -> f32 {
+    let y: f32 = 0.0
+    for i in 0..at { y += c.cards[i].h + GAP }
+    y
+}
+
+/// The column under the pointer; the space to the right of a column belongs to it.
+priv fn column_at(cols: [Column], p: Point) -> Option<u64> {
+    if p.x < 0.0 || p.y < 0.0 || p.y >= p.h { return .None }
+    let col = (p.x / STRIDE).to_u64()
+    if col < cols.len() { .Some(col) } else { .None }
+}
+
+pub fn drop_at(cols: [Column], p: Point) -> Option<Spot> {
+    let .Some(col) = column_at(cols, p) else { return .None }
+    let c = cols[col]
+    let y = p.y - HEADER + c.scroll
+    let at: u64 = 0
+    while at < c.cards.len() && y >= c.top(at) + c.cards[at].h / 2.0 { at += 1 }
+    .Some(Spot { col, at })
+}
+
+pub fn card_at(cols: [Column], p: Point) -> Option<Spot> {
+    let .Some(col) = column_at(cols, p) else { return .None }
+    if p.y < HEADER || p.x - col.to_f32() * STRIDE >= COL_W { return .None }
+    let c = cols[col]
+    let y = p.y - HEADER + c.scroll
+    for at in 0..c.cards.len() {
+        if y >= c.top(at) && y < c.top(at) + c.cards[at].h { return .Some(Spot { col, at }) }
+    }
+    .None
+}
+
+pub fn Board.grab(mut b: Board, p: Point) {
+    let .Some(from) = card_at(b.cols, p) else { return }
+    let c = b.cols[from.col]
+    b.drag = .Some(Drag {
+        from
+        grab_x: p.x - from.col.to_f32() * STRIDE
+        grab_y: p.y - HEADER + c.scroll - c.top(from.at)
+        now: p
+    })
+}
+
+pub fn Board.drag_to(mut b: Board, p: Point) {
+    if b.drag is .Some(d) { b.drag = .Some(Drag { now: p, ..d }) }
+}
+
+pub fn Board.drop(mut b: Board) {
+    let .Some(d) = b.drag else { return }
+    b.drag = .None
+    let .Some(to) = drop_at(b.cols, d.now) else { return }
+    let card = b.cols[d.from.col].cards.remove(d.from.at) catch { std.NotFound { .. } => return }
+    let at = if to.col == d.from.col && to.at > d.from.at { to.at - 1 } else { to.at }
+    b.cols[to.col].cards.insert(at, move card) catch { std.NotFound { .. } => return }
+}
+
+pub fn Board.scroll(mut b: Board, p: Point, dy: f32) {
+    let .Some(col) = column_at(b.cols, p) else { return }
+    let c = b.cols[col]
+    let most = std.num.max(c.top(c.cards.len()) - (p.h - HEADER), 0.0)
+    b.cols[col].scroll = std.num.clamp(c.scroll + dy, 0.0, most)
+}
+
+pub fn demo() -> Board {
+    let b = Board {}
+    let columns: [(str, u64); 4] = [("A fazer", 30), ("Fazendo", 4), ("Vazia", 0), ("Feito", 12)]
+    for (name, count) in columns {
+        let c = Column { name: name.clone() }
+        for i in 1..count + 1 {
+            c.cards.push(Card { title: "${name} ${i}", h: 48.0 + (i % 3).to_f32() * 16.0 })
+        }
+        b.cols.push(move c)
+    }
+    b
+}
+
+priv fn card(mut v: ui.View<interaction.Msg>, c: Card, opacity: f32) {
+    let t = ui.Theme.dark()
+    let style = v.style(ui.Style {
+        bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0), opacity
+    })
+    v.col("card", ui.Box { w: .Fixed(COL_W), h: .Fixed(c.h), style }) { mut v => v.label(c.title) }
+}
+
+/// Places `body` at `x, y` over the open stack.
+priv fn float(mut v: ui.View<interaction.Msg>, key: str, x: f32, y: f32, body: |mut ui.View<interaction.Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, body)
+}
+
+pub fn draw(b: Board, mut v: ui.View<interaction.Msg>, h: f32) {
+    let accent = v.style(ui.Style { bg: .Some(ui.Color.srgb(70, 140, 250, 1.0)), radius: 1.5 })
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("board", ui.Box { h: .Fixed(h), style: clip }) { mut v =>
+        v.row("cols", ui.Box { h: .Fill, gap: STRIDE - COL_W }) { mut v =>
+            for col in 0..b.cols.len() {
+                let c = b.cols[col]
+                v.col_ix(col, ui.Box { w: .Fixed(COL_W), h: .Fill }) { mut v =>
+                    v.text_box("name", "${c.name} (${c.cards.len()})", .Fill, .Fixed(HEADER), ui.StyleId.none())
+                    let count = c.cards.len()
+                    let at = ui.ListAt { first: 0, end: count, anchor: 0, top: -c.scroll, sticky: .None, count }
+                    v.list("list", ui.Box { h: .Fill }, at) { mut v =>
+                        for i in 0..count {
+                            let held = b.drag is .Some(d) && d.from == Spot { col, at: i }
+                            v.col_ix(i, ui.Box { h: .Fixed(c.cards[i].h + GAP) }) { mut v =>
+                                card(mut v, c.cards[i], if held { 0.35 } else { 1.0 })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if b.drag is .Some(d) {
+            if drop_at(b.cols, d.now) is .Some(to) {
+                let c = b.cols[to.col]
+                let y = std.num.clamp(HEADER + c.top(to.at) - c.scroll - GAP / 2.0 - 1.5, HEADER - 4.0, h - 3.0)
+                float(mut v, "mark", to.col.to_f32() * STRIDE, y) { mut v =>
+                    v.rect("bar", ui.Box { w: .Fixed(COL_W), h: .Fixed(3.0), style: accent })
+                }
+            }
+            let (x, y) = (std.num.max(d.now.x - d.grab_x, 0.0), std.num.max(d.now.y - d.grab_y, 0.0))
+            float(mut v, "ghost", x, y) { mut v => card(mut v, b.cols[d.from.col].cards[d.from.at], 0.85) }
+        }
+    }
+    // The board takes the gesture, not the card: a card that leaves the tree ends its drag without an event.
+    v.on_drag { e =>
+        let p = Point { x: e.x - e.rect.x, y: e.y - e.rect.y, h: e.rect.h }
+        .Some(match e.kind {
+            .Start => .Grab { p }
+            .Move => .Drag { p }
+            .End => .Drop
+            .Cancel => .Cancel
+        })
+    }
+    v.on_input { move e =>
+        let p = Point { x: e.x, y: e.y, h: e.rect.h }
+        if e.kind is .Wheel { dy, .. } { .Send(.ScrollColumn { p, dy }) } else { .Pass }
+    }
+}

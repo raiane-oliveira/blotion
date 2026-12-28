@@ -1,0 +1,205 @@
+namespace interaction
+
+priv const W: f32 = 1040.0
+priv const H: f32 = 644.0
+/// The height left for the board and the table.
+priv const AREA: f32 = 600.0
+
+/// Three cards 40 points tall, no cards, and one card.
+priv fn columns() -> Vec<interaction.board.Column> {
+    let made: Vec<interaction.board.Column> = []
+    for titles in ["abc", "", "d"] {
+        let c = interaction.board.Column { name: "" }
+        for i in 0..titles.len() { c.cards.push(interaction.board.Card { title: titles[i..i + 1].clone(), h: 40.0 }) }
+        made.push(move c)
+    }
+    made
+}
+
+priv fn at(x: f32, y: f32) -> interaction.board.Point { interaction.board.Point { x, y, h: AREA } }
+
+/// The titles of every column: "abc||d".
+priv fn order(b: interaction.board.Board) -> str {
+    let out = ""
+    for i in 0..b.cols.len() {
+        if i > 0 { out.push("|") }
+        for c in b.cols[i].cards { out.push(c.title) }
+    }
+    out
+}
+
+priv fn moved(from: interaction.board.Point, to: interaction.board.Point) -> str {
+    let b = interaction.board.Board { cols: columns() }
+    b.grab(from)
+    b.drag_to(to)
+    b.drop()
+    order(b)
+}
+
+test "the destination is the nearest gap of the column under the pointer" {
+    let cols = columns()
+    let cases: [(f32, f32, interaction.board.Spot); 8] = [
+        (10.0, 0.0, interaction.board.Spot { col: 0, at: 0 }),
+        (10.0, 55.0, interaction.board.Spot { col: 0, at: 0 }),
+        (10.0, 57.0, interaction.board.Spot { col: 0, at: 1 }),
+        (10.0, 105.0, interaction.board.Spot { col: 0, at: 2 }),
+        (10.0, 599.0, interaction.board.Spot { col: 0, at: 3 }),
+        (250.0, 50.0, interaction.board.Spot { col: 0, at: 0 }),
+        (300.0, 300.0, interaction.board.Spot { col: 1, at: 0 }),
+        (520.0, 300.0, interaction.board.Spot { col: 2, at: 1 }),
+    ]
+    for (x, y, want) in cases {
+        assert interaction.board.drop_at(cols, at(x, y)) == .Some(want)
+    }
+}
+
+test "there is no destination outside the board" {
+    let cols = columns()
+    let cases: [(f32, f32); 4] = [(-1.0, 50.0), (10.0, -1.0), (10.0, 600.0), (768.0, 50.0)]
+    for (x, y) in cases {
+        assert interaction.board.drop_at(cols, at(x, y)) is .None
+    }
+}
+
+test "the destination counts what the column has scrolled" {
+    let cols = columns()
+    cols[0].scroll = 48.0
+    assert interaction.board.drop_at(cols, at(10.0, 55.0)) == .Some(interaction.board.Spot { col: 0, at: 1 })
+    assert interaction.board.card_at(cols, at(10.0, 40.0)) == .Some(interaction.board.Spot { col: 0, at: 1 })
+}
+
+test "dropping moves the card, and its own two gaps leave it in place" {
+    let b_card = at(10.0, 90.0)
+    assert moved(b_card, at(300.0, 300.0)) == "ac|b|d"
+    assert moved(b_card, at(520.0, 40.0)) == "ac||bd"
+    assert moved(b_card, at(520.0, 500.0)) == "ac||db"
+    assert moved(b_card, at(10.0, 0.0)) == "bac||d"
+    assert moved(b_card, at(10.0, 500.0)) == "acb||d"
+    assert moved(b_card, at(10.0, 90.0)) == "abc||d"
+    assert moved(b_card, at(10.0, 110.0)) == "abc||d"
+    assert moved(b_card, at(900.0, 90.0)) == "abc||d"
+}
+
+/// A window that takes host events, as the Linux host sends them.
+priv struct Bench { sh: ui.Window, w: ui.Scene<Msg>, s: State }
+
+priv fn bench(show_table: bool) -> Bench {
+    let s = State { board: interaction.board.Board { cols: columns() }, table: interaction.table.demo(), show_table }
+    let b = Bench { sh: ui.Window.headless(.Dark), w: ui.Scene.open<Msg>(1024, W, H), s: move s }
+    let _ = b.w.step_with(b.s, mut b.sh, ui.OutlineText {}, draw)
+    b
+}
+
+priv fn Bench.send(mut b: Bench, kind: u32, mods: u32, x: f32, y: f32) needs { ui.WindowHost } {
+    let ev = ui.engine.HostEvent { kind, mods, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 1 }
+    assert b.sh.route_event_with(ev, mut b.w, mut b.s, draw, on)
+    let _ = b.w.step_with(b.s, mut b.sh, ui.OutlineText {}, draw)
+}
+
+priv fn Bench.escape(mut b: Bench) needs { ui.WindowHost } {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 27, b: 0, t_ns: 1 }
+    assert b.sh.route_event_with(ev, mut b.w, mut b.s, draw, on)
+}
+
+test "a drag through the window moves the card" {
+    provide { ui.WindowHost } {
+        let b = bench(false)
+        b.send(ui.engine.EV_DOWN, 0, 10.0, TOP_H + 90.0)
+        assert b.s.board.drag is .Some(_)
+        b.send(ui.engine.EV_MOVE, 0, 300.0, TOP_H + 200.0)
+        b.send(ui.engine.EV_UP, 0, 300.0, TOP_H + 200.0)
+        assert order(b.s.board) == "ac|b|d"
+    }
+}
+
+test "Escape cancels in the middle of a drag, and the release that follows does nothing" {
+    provide { ui.WindowHost } {
+        let b = bench(false)
+        b.send(ui.engine.EV_DOWN, 0, 10.0, TOP_H + 90.0)
+        b.send(ui.engine.EV_MOVE, 0, 300.0, TOP_H + 200.0)
+        b.escape()
+        assert b.s.board.drag is .None
+        b.send(ui.engine.EV_MOVE, 0, 310.0, TOP_H + 200.0)
+        b.send(ui.engine.EV_UP, 0, 310.0, TOP_H + 200.0)
+        assert order(b.s.board) == "abc||d"
+    }
+}
+
+test "losing the window focus cancels the drag" {
+    provide { ui.WindowHost } {
+        let b = bench(false)
+        b.send(ui.engine.EV_DOWN, 0, 10.0, TOP_H + 90.0)
+        b.send(ui.engine.EV_MOVE, 0, 300.0, TOP_H + 200.0)
+        b.send(ui.engine.EV_BLUR, 0, 0.0, 0.0)
+        assert b.s.board.drag is .None
+        assert order(b.s.board) == "abc||d"
+    }
+}
+
+test "the wheel scrolls the column under the pointer during a drag" {
+    provide { ui.WindowHost } {
+        let b = bench(false)
+        b.s.board = interaction.board.demo()
+        b.send(ui.engine.EV_DOWN, 0, 10.0, TOP_H + 50.0)
+        b.send(ui.engine.EV_MOVE, 0, 10.0, TOP_H + 300.0)
+        let before = interaction.board.drop_at(b.s.board.cols, at(10.0, 300.0))
+        b.send(ui.engine.EV_SCROLL, 0, 0.0, -400.0)
+        assert b.s.board.cols[0].scroll == 400.0
+        assert b.s.board.drag is .Some(_)
+        assert interaction.board.drop_at(b.s.board.cols, at(10.0, 300.0)) != before
+        b.send(ui.engine.EV_UP, 0, 10.0, TOP_H + 300.0)
+        assert b.s.board.cols[0].cards.len() == 30 && b.s.board.cols[0].cards[0].title == "A fazer 2"
+    }
+}
+
+test "the wheel scrolls rows, and with Shift it scrolls columns" {
+    provide { ui.WindowHost } {
+        let b = bench(true)
+        b.send(ui.engine.EV_MOVE, 0, 500.0, 300.0)
+        b.send(ui.engine.EV_SCROLL, 0, 0.0, -48.0)
+        assert b.s.table.y == 48.0 && b.s.table.x == 0.0
+        let shift = ui.engine.mac_mod_bits(ui.Mods { shift: true })
+        b.send(ui.engine.EV_SCROLL, shift, 0.0, -72.0)
+        assert b.s.table.y == 48.0 && b.s.table.x == 72.0
+    }
+}
+
+test "the bar drags the columns from one end to the other" {
+    provide { ui.WindowHost } {
+        let b = bench(true)
+        let y = H - 7.0
+        b.send(ui.engine.EV_DOWN, 0, interaction.table.FROZEN_W + 20.0, y)
+        b.send(ui.engine.EV_MOVE, 0, W * 2.0, y)
+        assert b.s.table.x == interaction.table.most_x(W)
+        b.send(ui.engine.EV_MOVE, 0, 0.0, y)
+        assert b.s.table.x == 0.0
+        b.send(ui.engine.EV_UP, 0, 0.0, y)
+    }
+}
+
+test "the frozen column stays while the others move, and only the visible rows exist" {
+    let b = bench(true)
+    b.s.table.scroll(500.0, 100_000.0, ui.Size { w: W, h: AREA })
+    b.w = ui.Scene.open<Msg>(1024, W, H)
+    let _ = b.w.step_with(b.s, mut b.sh, ui.OutlineText {}, draw)
+    let body = ui.key("root").child("table").child("body")
+    let row: u64 = 3125
+    let .Some(frozen) = rect(b, body.child("frozen").index(row)) else { assert false; return }
+    assert frozen.x == 0.0
+    let .Some(cell) = rect(b, body.child("rest").index(row).child("cut").child("cells").index(1)) else { assert false; return }
+    assert cell.x == interaction.table.FROZEN_W - 160.0
+    assert cell.y == frozen.y
+    assert rect(b, body.child("frozen").index(0)) is .None
+    assert b.w.slab.v.node_count() < 400
+}
+
+priv fn rect(b: Bench, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(i) = b.w.slab.shown.find(id) else { return .None }
+    .Some(b.w.slab.shown.presented[i])
+}
+
+test "a row shows the columns that fit and how much of the first is cut" {
+    assert interaction.table.span(0.0, 820.0) == interaction.table.Span { first: 0, end: 3, cut: 0.0 }
+    assert interaction.table.span(500.0, 820.0) == interaction.table.Span { first: 1, end: 4, cut: 160.0 }
+    assert interaction.table.span(interaction.table.most_x(W), 820.0).end == interaction.table.COLS - 1
+}
