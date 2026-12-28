@@ -1,0 +1,121 @@
+namespace spike.store
+
+priv fn first_sample() -> Vec<Page> { [Page { id: 1, title: "Ação rápida", body: "Coração, pão e informações 🚀" }] }
+
+priv fn samples() -> Vec<Page> {
+    [
+        Page { id: 1, title: "Ação rápida", body: "Coração, pão e informações 🚀" },
+        Page { id: 2, title: "Plain notes", body: "nothing special 👩‍💻 🇧🇷" },
+    ]
+}
+
+test "pages survive close and reopen, accents and emoji included" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spike-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("pages.db")?
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path, .{}) } {
+            setup()?
+            for page in samples() {
+                save(page)?
+            }
+        }
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path, .{}) } {
+            setup()?
+            assert load_all()? == samples()
+        }
+    }
+}
+
+test "synchronous is NORMAL on every open until setup raises it to FULL" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spike-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("pages.db")?
+        for _ in 0..2 {
+            provide { std.sys.Clock.Fixed, sql.sqlite.Open(path, .{}) } {
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+                setup()?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            }
+        }
+    }
+}
+
+test "with a reader pool, every write path uses the writer that has FULL" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spike-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(dir.join("pages.db")?, readers: 4) } {
+            // Writer and readers disagree here, which shows that the query runs on a reader.
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+            assert sql"PRAGMA synchronous".scalar<i64>()? == 2
+            setup()?
+            let in_tx = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                tx.scalar<i64>(sql"PRAGMA synchronous")?
+            })?
+            assert in_tx == 2
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+        }
+    }
+}
+
+test "a writer replaced after an I/O error comes back without FULL" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            provide { sql.sqlite.Open("/pages.db", .{}) } {
+                setup()?
+                let tx = sql.Db.begin(.Immediate)?
+                provide { sql.InTx(tx) } { save(first_sample()[0])? }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+                let committed = try sql.Db.commit(tx)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert committed.is_err()
+                sql.Db.rollback(tx)?
+                assert load_all()? == []
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+                setup()?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            }
+        }
+    }
+}
+
+test "a transaction that fails midway leaves no changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("spike-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("pages.db")?
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path, .{}) } {
+            setup()?
+            save(first_sample()[0])?
+            let failed = try sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = tx.exec(sql"UPDATE page SET title = 'changed' WHERE id = 1")?
+                let _ = tx.exec(sql"INSERT INTO page VALUES(2, 'second', 'body')")?
+                let _ = tx.exec(sql"INSERT INTO page VALUES(1, 'duplicate', 'body')")?
+            })
+            assert failed is .Err(.UniqueViolation)
+        }
+        provide { std.sys.Clock.Fixed, sql.sqlite.Open(path, .{}) } {
+            setup()?
+            assert load_all()? == first_sample()
+            assert search("changed")? == []
+            assert search("second")? == []
+            assert search("acao")? == [1]
+        }
+    }
+}
+
+test "search matches accented text with and without accents" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(migrations())?
+        for page in samples() {
+            save(page)?
+        }
+        for query in ["ação", "acao", "AÇÃO", "coração", "coracao", "informacoes", "inform*"] {
+            assert search(query)? == [1]
+        }
+        // unicode61 does not index emoji.
+        assert search("\"🚀\"")? == []
+    }
+}
