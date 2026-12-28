@@ -1,0 +1,195 @@
+namespace core
+
+/// What is being erased.
+priv struct Gone {
+    pages: Set<PageId> = Set.new()
+    blocks: Set<BlockId> = Set.new()
+    databases: Set<DatabaseId> = Set.new()
+    properties: Set<PropertyId> = Set.new()
+    /// Options are named with their property, because two properties may have options in common.
+    choices: Set<(PropertyId, ChoiceId)> = Set.new()
+}
+
+/// Erases `gone`, everything that can't exist without it and every reference to it, and writes
+/// `write` in the same operation.
+priv fn erase(mut w: Workspace, move gone: Gone, move write: Vec<Record>) -> Operation fails { Error } {
+    // Each pass can find something that holds more, like a row that has a database.
+    loop {
+        let before = gone.pages.len() + gone.blocks.len() + gone.databases.len() + gone.properties.len()
+        for p in w.pages.values_view() {
+            let inside = match p.parent {
+                .Root => false
+                .Page(page) => gone.pages.contains(page)
+                .Database(database) => gone.databases.contains(database)
+            }
+            if inside { gone.pages.insert(p.id) }
+        }
+        for d in w.databases.values_view() {
+            if gone.pages.contains(d.page) { gone.databases.insert(d.id) }
+        }
+        for b in w.blocks.values_view() {
+            let inside = gone.pages.contains(b.page) || b.parent is .Some(parent) && gone.blocks.contains(parent)
+            let shows = b.kind is .Database { database, .. } && gone.databases.contains(database)
+            if inside || shows { gone.blocks.insert(b.id) }
+        }
+        for p in w.properties.values_view() {
+            let depends = match p.kind {
+                .Relation { database, .. } => gone.databases.contains(database)
+                .Rollup { relation, property, .. } => gone.properties.contains(relation) || gone.properties.contains(property)
+                _ => false
+            }
+            if depends || gone.databases.contains(p.database) { gone.properties.insert(p.id) }
+        }
+        if gone.pages.len() + gone.blocks.len() + gone.databases.len() + gone.properties.len() == before { break }
+    }
+
+    let erased: Vec<RecordId> = []
+    for id in gone.pages.items_view() { erased.push(.Page(id)) }
+    for id in gone.blocks.items_view() { erased.push(.Block(id)) }
+    for id in gone.databases.items_view() { erased.push(.Database(id)) }
+    for id in gone.properties.items_view() { erased.push(.Property(id)) }
+    w.values.for_each() { cell, value =>
+        if gone.pages.contains(cell.row) || gone.properties.contains(cell.property) {
+            erased.push(.Value(cell))
+        } else if strip_value(value, cell.property, gone) is .Some(left) {
+            if left != value { write.push(.Value { cell, value: move left }) }
+        } else {
+            erased.push(.Value(cell))
+        }
+    }
+    for v in w.views.values_view() {
+        if gone.databases.contains(v.database) || gone.blocks.contains(v.block) {
+            erased.push(.View(v.id))
+        } else {
+            let left = strip_view(v, gone)
+            if left != v { write.push(.View(move left)) }
+        }
+    }
+    for p in w.properties.values_view() {
+        if gone.properties.contains(p.id) { continue }
+        let left = strip_property(p, gone)
+        if left != p { write.push(.Property(move left)) }
+    }
+    set_records(mut w, move write, move erased)?
+}
+
+/// What is left of a value of `property`, or `.None` if nothing is.
+priv fn strip_value(value: Value, property: PropertyId, gone: Gone) -> Option<Value> {
+    match value {
+        .Select(choice) | .Status(choice) => if gone.choices.contains((property, choice)) { return .None }
+        .MultiSelect(choices) => {
+            let left = [c for c in choices if !gone.choices.contains((property, c))]
+            return if left.is_empty() && !choices.is_empty() { .None } else { .Some(.MultiSelect(move left)) }
+        }
+        .Relation(pages) => {
+            let left = [p for p in pages if !gone.pages.contains(p)]
+            return if left.is_empty() && !pages.is_empty() { .None } else { .Some(.Relation(move left)) }
+        }
+        _ => {}
+    }
+    .Some(value.clone())
+}
+
+priv fn strip_property(property: Property, gone: Gone) -> Property {
+    let left = property.clone()
+    match property.kind {
+        .Relation { database, single, pair: .Some(pair) } => if gone.properties.contains(pair) {
+            left.kind = .Relation { database, single, pair: .None }
+        }
+        .Button { label, actions } => {
+            let kept: Vec<Action> = []
+            for action in actions {
+                match action {
+                    .SetValue { property: target, value } => {
+                        if gone.properties.contains(target) { continue }
+                        if value is .Some(v) {
+                            if strip_value(v, target, gone) is .Some(some) {
+                                kept.push(.SetValue { property: target, value: .Some(move some) })
+                            }
+                            continue
+                        }
+                    }
+                    .AddRow(database) => if gone.databases.contains(database) { continue }
+                    .OpenPage(page) => if gone.pages.contains(page) { continue }
+                    .OpenUrl(_) => {}
+                }
+                kept.push(action.clone())
+            }
+            left.kind = .Button { label: label.clone(), actions: move kept }
+        }
+        _ => {}
+    }
+    left
+}
+
+priv fn strip_view(v: View, gone: Gone) -> View {
+    let left = v.clone()
+    left.filter = strip_filter(v.filter, gone) ?? .All([])
+    left.sorts = [s for s in v.sorts if !gone.properties.contains(s.property)]
+    left.group = strip_grouping(v.group, gone)
+    left.subgroup = strip_grouping(v.subgroup, gone)
+    if v.group.is_some() && left.group.is_none() { left.group = std.mem.replace(mut left.subgroup, .None) }
+    left.colors = []
+    for rule in v.colors {
+        if rule.target is .Cell(property) && gone.properties.contains(property) { continue }
+        // Without its filter, the rule would color every row.
+        if strip_filter(rule.filter, gone) is .Some(filter) {
+            left.colors.push(ColorRule { filter: move filter, target: rule.target, color: rule.color })
+        }
+    }
+    left.properties = [p for p in v.properties if !gone.properties.contains(p.property)]
+    if v.parent_item is .Some(property) && gone.properties.contains(property) { left.parent_item = .None }
+    if v.preview is .Files(property) && gone.properties.contains(property) { left.preview = .None }
+    left
+}
+
+priv fn strip_grouping(grouping: Option<Grouping>, gone: Gone) -> Option<Grouping> {
+    let .Some(g) = grouping else { return .None }
+    if gone.properties.contains(g.property) { return .None }
+    let left = g.clone()
+    left.groups.retain() { state =>
+        match state.key {
+            .Choice(choice) => !gone.choices.contains((g.property, choice))
+            .Page(page) => !gone.pages.contains(page)
+            _ => true
+        }
+    }
+    .Some(move left)
+}
+
+/// What is left of a filter, or `.None` if it had rules and none is left.
+priv fn strip_filter(filter: Filter, gone: Gone) -> Option<Filter> {
+    match filter {
+        .All(filters) => {
+            let left = strip_filters(filters, gone)
+            if left.is_empty() && !filters.is_empty() { .None } else { .Some(.All(move left)) }
+        }
+        .Any(filters) => {
+            let left = strip_filters(filters, gone)
+            if left.is_empty() && !filters.is_empty() { .None } else { .Some(.Any(move left)) }
+        }
+        .Rule { property, condition } => {
+            if gone.properties.contains(property) { return .None }
+            let left: Condition = match condition {
+                .Is(value) => .Is(strip_value(value, property, gone)?)
+                .IsNot(value) => .IsNot(strip_value(value, property, gone)?)
+                .Contains(value) => .Contains(strip_value(value, property, gone)?)
+                .NotContains(value) => .NotContains(strip_value(value, property, gone)?)
+                .Less(value) => .Less(strip_value(value, property, gone)?)
+                .AtMost(value) => .AtMost(strip_value(value, property, gone)?)
+                .Greater(value) => .Greater(strip_value(value, property, gone)?)
+                .AtLeast(value) => .AtLeast(strip_value(value, property, gone)?)
+                .Empty | .NotEmpty | .StartsWith(_) | .EndsWith(_) | .Within(_) => condition.clone()
+            }
+            .Some(.Rule { property, condition: move left })
+        }
+    }
+}
+
+priv fn strip_filters(filters: [Filter], gone: Gone) -> Vec<Filter> {
+    let left: Vec<Filter> = []
+    for f in filters {
+        if strip_filter(f, gone) is .Some(some) { left.push(move some) }
+    }
+    left
+}

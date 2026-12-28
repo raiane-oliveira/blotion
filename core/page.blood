@@ -14,7 +14,7 @@ pub enum Font { Sans, Serif, Mono }
 @derive(Copy, Eq, Show)
 pub enum Width { Normal, Full }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Parent {
     Root
     Page { page: PageId }

@@ -5,10 +5,19 @@ pub const TYPING_PAUSE: i64 = 1_000_000_000
 
 /// An operation that was applied and the one that undoes it.
 @derive(Eq)
-pub struct Change { pub operation: Operation, pub inverse: Operation }
+pub struct Change {
+    pub operation: Operation
+    pub inverse: Operation
+    /// Every record that the operation created, changed or erased, once each. A record that isn't in
+    /// the workspace anymore was erased.
+    pub records: Vec<RecordId>
+}
 
 @derive(Copy, Eq)
-priv struct Typing { block: BlockId, at: std.time.Timestamp }
+priv enum Typed { Block { block: BlockId }, Title { page: PageId } }
+
+@derive(Copy, Eq)
+priv struct Typing { into: Typed, at: std.time.Timestamp }
 
 /// The steps that can be undone and redone. Each function that changes the workspace returns the
 /// changes it made, in order; if one of them fails, the workspace and the history stay as they were.
@@ -18,6 +27,8 @@ pub struct History {
     /// The last keystroke, while the last step is still open to the next one.
     priv typing: Option<Typing> = .None
 }
+
+pub fn History.new() -> History { History {} }
 
 /// Applies `operations` as one step.
 pub fn History.apply(mut h: History, mut w: Workspace, move operations: Vec<Operation>) -> Vec<Change> fails { Error } {
@@ -34,8 +45,21 @@ pub fn History.apply(mut h: History, mut w: Workspace, move operations: Vec<Oper
 pub fn History.type_text(
     mut h: History, mut w: Workspace, block: BlockId, move text: RichText, at: std.time.Timestamp
 ) -> Vec<Change> fails { Error } {
-    let changes = apply_all(mut w, [.EditBlock { block, edit: .Text(move text), at }])?
-    let joins = h.typing is .Some(last) && last.block == block && at.ns >= last.at.ns && at.ns - last.at.ns < TYPING_PAUSE
+    h.type_into(mut w, .Block(block), .EditBlock { block, edit: .Text(move text), at }, at)?
+}
+
+/// Changes the title of a page, joining the previous step like `History.type_text`.
+pub fn History.type_title(
+    mut h: History, mut w: Workspace, page: PageId, move title: str, at: std.time.Timestamp
+) -> Vec<Change> fails { Error } {
+    h.type_into(mut w, .Title(page), .EditPage { page, edit: .Title(move title), at }, at)?
+}
+
+priv fn History.type_into(
+    mut h: History, mut w: Workspace, into: Typed, move operation: Operation, at: std.time.Timestamp
+) -> Vec<Change> fails { Error } {
+    let changes = apply_all(mut w, [move operation])?
+    let joins = h.typing is .Some(last) && last.into == into && at.ns >= last.at.ns && at.ns - last.at.ns < TYPING_PAUSE
     if joins {
         let last = h.done.len() - 1
         h.done[last][0].operation = changes[0].operation.clone()
@@ -43,7 +67,7 @@ pub fn History.type_text(
         h.done.push(changes.clone())
     }
     h.undone = []
-    h.typing = .Some(Typing { block, at })
+    h.typing = .Some(Typing { into, at })
     changes
 }
 
@@ -77,7 +101,63 @@ priv fn apply_all(mut w: Workspace, move operations: Vec<Operation>) -> Vec<Chan
                 fail e
             }
         }
-        changes.push(Change { operation: move operation, inverse: move inverse })
+        let records = changed_records(w, operation, inverse)
+        changes.push(Change { operation: move operation, inverse: move inverse, records: move records })
     }
     changes
+}
+
+/// The records that `operation`, just applied, changed.
+priv fn changed_records(w: Workspace, operation: Operation, inverse: Operation) -> Vec<RecordId> {
+    // Operations that reach records they don't name are undone by one that lists all of them.
+    if inverse is .SetRecords { write, erase: erased } {
+        let ids = [r.id() for r in write]
+        for id in erased { ids.push(id) }
+        return ids
+    }
+    match operation {
+        .CreatePage(page) => page_records(w, page)
+        .RemovePage(_) => if inverse is .CreatePage(page) { page_records(w, page) } else { [] }
+        .EditPage { page, .. } | .MovePage { page, .. } | .DeletePage { page, .. } | .RestorePage(page) => [.Page(page)]
+        .CreateBlock { block, inside, .. } => block_records(block, inside)
+        .DeleteBlock { .. } => if inverse is .CreateBlock { block, inside, .. } { block_records(block, inside) } else { [] }
+        .EditBlock { block, .. } | .MoveBlock { block, .. } => {
+            let ids: Vec<RecordId> = [.Block(block)]
+            if w.blocks.get_view(block) is .Some(b) { ids.push(.Page(b.page)) }
+            ids
+        }
+        .SetValue { cell, value, .. } => {
+            let ids: Vec<RecordId> = [.Page(cell.row), .Value(cell)]
+            if w.properties.get_view(cell.property) is .Some(p) && p.kind is .Relation { pair: .Some(pair), .. }
+                && inverse is .SetValue { value: before, .. } {
+                let changed: Set<PageId> = Set.new()
+                for page in related_pages(value) { changed.insert(page) }
+                for page in related_pages(before) { if !changed.insert(page) { changed.remove(page) } }
+                for page in changed.items_view() { ids.push(.Value(Cell { row: page, property: pair })) }
+            }
+            ids
+        }
+        .EditDatabase(database) => [.Database(database.id)]
+        .DeleteDatabase { database, .. } | .RestoreDatabase(database) => [.Database(database)]
+        .EditProperty(property) => [.Property(property.id)]
+        .CreateView(view) | .EditView(view) => [.View(view.id)]
+        .DeleteView(view) => [.View(view)]
+        .CreateDatabase { .. } | .RemoveDatabase(_) | .CreateProperty { .. } | .DeleteProperty(_) | .SetRecords { .. } => []
+    }
+}
+
+/// A page created or erased and, if it's a row, its numbers.
+priv fn page_records(w: Workspace, page: Page) -> Vec<RecordId> {
+    let ids: Vec<RecordId> = [.Page(page.id)]
+    for property in id_properties(w, page.parent) {
+        ids.push(.Property(property))
+        ids.push(.Value(Cell { row: page.id, property }))
+    }
+    ids
+}
+
+priv fn block_records(block: Block, inside: [Block]) -> Vec<RecordId> {
+    let ids: Vec<RecordId> = [.Page(block.page), .Block(block.id)]
+    for b in inside { ids.push(.Block(b.id)) }
+    ids
 }

@@ -320,7 +320,11 @@ test "typing after an undo starts a step and drops what was undone" {
 priv const ORDERS: [str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"]
 
 priv fn random_parent(mut rng: std.rand.Rng) -> Parent {
-    if rng.below(3) == 0 { .Root } else { .Page(page_id(rng.below(7))) }
+    match rng.below(5) {
+        0 => .Root
+        1 | 2 => .Page(page_id(rng.below(PAGES)))
+        _ => .Database(database_id(rng.below(3)))
+    }
 }
 
 priv fn random_above(mut rng: std.rand.Rng) -> Option<BlockId> {
@@ -337,26 +341,123 @@ priv fn random_text(mut rng: std.rand.Rng) -> RichText {
 }
 
 priv fn random_kind(mut rng: std.rand.Rng) -> BlockKind {
-    match rng.below(9) {
+    match rng.below(11) {
         0 => .Heading1
         1 => .Todo(rng.below(2) == 0)
         2 => .Code("blood")
         3 => .Columns
         4 => .Column(rng.below(4).to_f64())
-        5 => .Subpage(page_id(rng.below(7)))
-        6 => .PageLink(page_id(rng.below(7)))
+        5 => .Subpage(page_id(rng.below(PAGES)))
+        6 => .PageLink(page_id(rng.below(PAGES)))
         7 => .Toggle
+        8 | 9 => .Database { database: database_id(rng.below(3)), full_page: rng.below(2) == 0 }
         _ => .Paragraph
     }
 }
 
+priv fn random_choices(mut rng: std.rand.Rng) -> Vec<Choice> { choices([n for n in 0..4u64 if rng.below(3) > 0]) }
+
+priv fn random_relation(mut rng: std.rand.Rng, pair: Option<u64>) -> PropertyKind {
+    relation(rng.below(3), rng.below(3) == 0, pair)
+}
+
+priv fn random_property_kind(mut rng: std.rand.Rng, w: Workspace) -> PropertyKind {
+    let property = property_id(rng.below(PROPERTIES))
+    match rng.below(10) {
+        0 => .Text
+        1 => .Select(random_choices(mut rng))
+        2 => .MultiSelect(random_choices(mut rng))
+        3 => .Status { todo: random_choices(mut rng), doing: [], done: [] }
+        4 => .Id { prefix: "N" }
+        5 | 6 => random_relation(mut rng, .None)
+        7 => .Rollup { relation: property_id(rng.below(PROPERTIES)), property, calculation: .None }
+        8 => .Button { label: "", actions: [
+            .SetValue { property, value: random_value(mut rng, w, property) }
+            if rng.below(2) == 0 { .OpenPage(page_id(rng.below(PAGES))) } else { .AddRow(database_id(rng.below(3))) }
+        ] }
+        _ => .Checkbox
+    }
+}
+
+/// Most of the time, a value of the type of the property.
+priv fn random_value(mut rng: std.rand.Rng, w: Workspace, property: PropertyId) -> Option<Value> {
+    if rng.below(6) == 0 { return .None }
+    let .Some(p) = w.properties.get_view(property) else { return .None }
+    if rng.below(10) == 0 { return .Some(.Checkbox(true)) }
+    let choice = choice_id(rng.below(4))
+    match p.kind {
+        .Text => .Some(.Text(random_text(mut rng)))
+        .Select(_) => .Some(.Select(choice))
+        .MultiSelect(_) => .Some(.MultiSelect([choice_id(n) for n in 0..4u64 if rng.below(2) == 0]))
+        .Status { .. } => .Some(.Status(choice))
+        .Relation { database, .. } => {
+            let rows = [r.id for r in w.pages.values_view() if r.parent == .Database(database) && rng.below(2) == 0]
+            .Some(.Relation(move rows))
+        }
+        _ => .Some(.Checkbox(true))
+    }
+}
+
+priv fn random_condition(mut rng: std.rand.Rng, w: Workspace, property: PropertyId) -> Condition {
+    if random_value(mut rng, w, property) is .Some(value) { .Contains(value.clone()) } else { .Empty }
+}
+
+priv fn random_grouping(mut rng: std.rand.Rng, w: Workspace, property: PropertyId) -> Option<Grouping> {
+    if rng.below(2) == 0 { return .None }
+    let groups: Vec<GroupState> = [GroupState { key: .Empty }]
+    match random_value(mut rng, w, property) {
+        .Some(.Select(choice)) | .Some(.Status(choice)) => groups.push(GroupState { key: .Choice(choice), hidden: true })
+        .Some(.Relation(pages)) => for page in pages { groups.push(GroupState { key: .Page(page) }) }
+        _ => {}
+    }
+    .Some(Grouping { property, groups: move groups })
+}
+
+/// Most of the time, a view that exists.
+priv fn random_view_id(mut rng: std.rand.Rng, w: Workspace) -> ViewId {
+    if w.views.is_empty() || rng.below(6) == 0 { return view_id(rng.below(5)) }
+    w.views.keys_view()[rng.below(w.views.len())]
+}
+
+priv fn random_view(mut rng: std.rand.Rng, w: Workspace, n: u64) -> View fails { Error } {
+    let block = block_id(rng.below(16))
+    let database = database_id(rng.below(3))
+    // Most of the time, a view that fits a block and names properties of its database.
+    if rng.below(8) > 0 {
+        let shown = [b.id for b in w.blocks.values_view() if b.kind is .Database { .. }]
+        if !shown.is_empty() { block = shown[rng.below(shown.len())] }
+        if w.blocks.get_view(block) is .Some(b) && b.kind is .Database { database: of, .. } { database = of }
+    }
+    let known = [p.id for p in w.properties.values_view() if p.database == database]
+    if known.is_empty() || rng.below(12) == 0 { known = [property_id(rng.below(PROPERTIES))] }
+    let (a, b) = (known[rng.below(known.len())], known[rng.below(known.len())])
+    let nesting = [p.id for p in w.properties.values_view() if p.database == database && p.kind is .Relation { database: to, single: true, .. } && to == database]
+    View {
+        block
+        database
+        filter: .Any([.Rule { property: a, condition: random_condition(mut rng, w, a) }, .Rule { property: b, condition: .NotEmpty }])
+        sorts: [Sort { property: a }]
+        group: random_grouping(mut rng, w, a)
+        subgroup: random_grouping(mut rng, w, b)
+        colors: [ColorRule { filter: .Rule { property: b, condition: random_condition(mut rng, w, b) }, target: .Cell(a), color: .Red }]
+        properties: if a == b { [ViewProperty { property: a }] } else { [ViewProperty { property: a }, ViewProperty { property: b }] }
+        parent_item: if nesting.is_empty() || rng.below(3) == 0 { .None } else { .Some(nesting[0]) }
+        ..new_view(n, 0, 0, ORDERS[rng.below(8)])?
+    }
+}
+
+priv const PAGES: u64 = 10
+priv const PROPERTIES: u64 = 14
+
 /// An operation over few ids and order keys, so that it often repeats or misses one.
-priv fn random_operation(mut rng: std.rand.Rng, at: std.time.Timestamp) -> Operation fails { Error } {
-    let page = page_id(rng.below(7))
+priv fn random_operation(mut rng: std.rand.Rng, w: Workspace, at: std.time.Timestamp) -> Operation fails { Error } {
+    let page = page_id(rng.below(PAGES))
     let block = block_id(rng.below(16))
     let order = ORDERS[rng.below(8)]
-    match rng.below(14) {
-        0 | 1 => .CreatePage(Page { created_at: at, edited_at: at, ..new_page(rng.below(7), random_parent(mut rng), order)? })
+    let property = rng.below(PROPERTIES)
+    let database = rng.below(3)
+    match rng.below(50) {
+        0 | 1 | 34 | 35 => .CreatePage(Page { created_at: at, edited_at: at, ..new_page(rng.below(PAGES), random_parent(mut rng), order)? })
         2 => .RemovePage(page)
         3 => {
             let edit: PageEdit = match rng.below(5) {
@@ -372,7 +473,7 @@ priv fn random_operation(mut rng: std.rand.Rng, at: std.time.Timestamp) -> Opera
         5 => .DeletePage { page, at }
         6 => .RestorePage(page)
         7 | 8 | 9 => {
-            let (root, on) = (rng.below(16), rng.below(7))
+            let (root, on) = (rng.below(16), rng.below(PAGES))
             let kind = random_kind(mut rng)
             let inside: Vec<Block> = []
             let above = root
@@ -393,8 +494,86 @@ priv fn random_operation(mut rng: std.rand.Rng, at: std.time.Timestamp) -> Opera
             }
             .EditBlock { block, edit: move edit, at }
         }
-        12 => .MoveBlock { block, parent: random_above(mut rng), order: OrderKey.parse(order)?, at }
-        _ => .DeleteBlock { block, at }
+        12 | 43 | 44 | 45 => {
+            let moved = if w.blocks.is_empty() { block } else { w.blocks.keys_view()[rng.below(w.blocks.len())] }
+            .MoveBlock { block: if rng.below(4) == 0 { block } else { moved }, parent: random_above(mut rng), order: OrderKey.parse(order)?, at }
+        }
+        13 => .DeleteBlock { block, at }
+        14 | 15 => .CreateDatabase {
+            database: Database { id: database_id(database), page }
+            title: new_property(property, database, order, if rng.below(8) == 0 { .Text } else { .Title })?
+        }
+        16 => .EditDatabase(Database {
+            id: database_id(database)
+            page: if w.databases.get_view(database_id(database)) is .Some(d) && rng.below(4) > 0 { d.page } else { page }
+            title: random_text(mut rng).text
+            deleted_at: if w.databases.get_view(database_id(database)) is .Some(d) { d.deleted_at } else { .None }
+        })
+        17 => if rng.below(3) == 0 { .RemoveDatabase(database_id(rng.below(4))) } else { .DeleteView(random_view_id(mut rng, w)) }
+        18 | 19 | 20 => {
+            if rng.below(3) > 0 {
+                return .CreateProperty { property: new_property(property, database, order, random_property_kind(mut rng, w))?, pair: .None }
+            }
+            let (to, other) = (rng.below(3), rng.below(PROPERTIES))
+            .CreateProperty {
+                property: new_property(property, database, order, relation(to, rng.below(2) == 0, .Some(other)))?
+                pair: .Some(new_property(other, to, ORDERS[rng.below(8)], relation(database, rng.below(3) == 0, .Some(property)))?)
+            }
+        }
+        21 | 22 => {
+            let kind = random_property_kind(mut rng, w)
+            let owner = database_id(database)
+            if w.properties.get_view(property_id(property)) is .Some(p) && rng.below(6) > 0 {
+                owner = p.database
+                kind = match p.kind {
+                    .Select(_) => .Select(random_choices(mut rng))
+                    .MultiSelect(_) => .MultiSelect(random_choices(mut rng))
+                    .Status { .. } => .Status { todo: [], doing: random_choices(mut rng), done: [] }
+                    .Relation { database: to, pair, .. } => .Relation { database: to, single: rng.below(2) == 0, pair }
+                    _ => p.kind.clone()
+                }
+            }
+            .EditProperty(Property { database: owner, ..new_property(property, 0, order, move kind)? })
+        }
+        23 => .DeleteProperty(property_id(property))
+        24 | 25 | 26 | 27 | 28 | 29 => {
+            let cell = Cell { row: page, property: property_id(property) }
+            // Most of the time, a row and a writable property of its database, often a two-way relation.
+            if rng.below(8) > 0 {
+                let writable: Vec<Cell> = []
+                let two_way: Vec<Cell> = []
+                for r in w.pages.values_view() {
+                    for p in w.properties.values_view() {
+                        if r.parent != .Database(p.database) || !is_writable(p.kind) { continue }
+                        writable.push(Cell { row: r.id, property: p.id })
+                        if p.kind is .Relation { pair: .Some(_), .. } { two_way.push(Cell { row: r.id, property: p.id }) }
+                    }
+                }
+                if !two_way.is_empty() && rng.below(2) == 0 { writable = move two_way }
+                if !writable.is_empty() { cell = writable[rng.below(writable.len())] }
+            }
+            .SetValue { cell, value: random_value(mut rng, w, cell.property), at }
+        }
+        36 => .DeleteDatabase { database: database_id(database), at }
+        37 => .RestoreDatabase(database_id(database))
+        // Without a block that shows a database there are no views.
+        46 | 47 => {
+            let shown = if w.databases.is_empty() { database_id(database) } else { w.databases.keys_view()[rng.below(w.databases.len())] }
+            let on = if w.pages.is_empty() { page } else { w.pages.keys_view()[rng.below(w.pages.len())] }
+            let kind: BlockKind = .Database { database: shown, full_page: false }
+            .CreateBlock { block: Block { page: on, ..new_block(rng.below(16), 0, .None, order, move kind)? }, inside: [], at }
+        }
+        30 | 31 | 48 | 49 => .CreateView(random_view(mut rng, w, rng.below(5))?)
+        32 => .DeleteView(random_view_id(mut rng, w))
+        _ => {
+            let view = random_view(mut rng, w, rng.below(5))?
+            view.id = random_view_id(mut rng, w)
+            if w.views.get_view(view.id) is .Some(v) && rng.below(6) > 0 {
+                view.block = v.block
+                view.database = v.database
+            }
+            .EditView(move view)
+        }
     }
 }
 
@@ -410,17 +589,172 @@ priv fn operation_index(operation: Operation) -> u64 {
         .EditBlock { .. } => 7
         .MoveBlock { .. } => 8
         .DeleteBlock { .. } => 9
+        .CreateDatabase { .. } => 10
+        .EditDatabase(_) => 11
+        .RemoveDatabase(_) => 12
+        .CreateProperty { .. } => 13
+        .EditProperty(_) => 14
+        .DeleteProperty(_) => 15
+        .SetValue { .. } => 16
+        .CreateView(_) => 17
+        .EditView(_) => 18
+        .DeleteView(_) => 19
+        .SetRecords { .. } => 20
+        .DeleteDatabase { .. } => 21
+        .RestoreDatabase(_) => 22
+    }
+}
+
+/// Checks that the ids in a value of `property`, or compared with one, exist.
+priv fn assert_names(w: Workspace, property: PropertyId, value: Value) fails { NotFound } {
+    let kind = w.properties.get(property)?.kind
+    match value {
+        .Select(choice) | .Status(choice) => assert choice_ids(kind).contains(choice)
+        .MultiSelect(choices) => for choice in choices { assert choice_ids(kind).contains(choice) }
+        .Relation(pages) => for page in pages {
+            assert kind is .Relation { database, .. } && w.pages.get(page)?.parent == .Database(database)
+        }
+        _ => {}
+    }
+}
+
+/// Checks the rules about databases in the documentation of `Workspace`.
+priv fn assert_database_rules(w: Workspace) fails { Error, NotFound } {
+    for d in w.databases.values_view() {
+        d.check()?
+        assert w.pages.contains(d.page)
+        let titles = [p.id for p in w.properties.values_view() if p.database == d.id && p.kind is .Title]
+        assert titles.len() == 1
+    }
+    let properties = w.properties.values_view()
+    for i in 0..properties.len() {
+        let p = properties[i]
+        p.check()?
+        assert w.databases.contains(p.database)
+        for j in 0..i { assert p.database != properties[j].database || p.order != properties[j].order }
+        match p.kind {
+            .Relation { database, pair, .. } => {
+                assert w.databases.contains(database)
+                if pair is .Some(id) {
+                    let other = w.properties.get(id)?
+                    assert other.database == database && id != p.id
+                    assert other.kind is .Relation { database: back, pair: .Some(of), .. } && back == p.database && of == p.id
+                }
+            }
+            .Rollup { relation, property, .. } => {
+                let through = w.properties.get(relation)?
+                let read = w.properties.get(property)?
+                assert through.database == p.database && through.kind is .Relation { database, .. } && read.database == database
+            }
+            .Button { actions, .. } => for action in actions {
+                match action {
+                    .SetValue { property, value } => {
+                        assert w.properties.contains(property)
+                        if value is .Some(v) { assert_names(w, property, v)? }
+                    }
+                    .AddRow(database) => assert w.databases.contains(database)
+                    .OpenPage(page) => assert w.pages.contains(page)
+                    .OpenUrl(_) => {}
+                }
+            }
+            .Id { next, .. } => {
+                let numbers: Vec<u64> = []
+                for page in w.pages.values_view() {
+                    if page.parent != .Database(p.database) { continue }
+                    assert w.values.get_view(Cell { row: page.id, property: p.id }) is .Some(.Id(n)) && n < next && !numbers.contains(n)
+                    if w.values.get_view(Cell { row: page.id, property: p.id }) is .Some(.Id(n)) { numbers.push(n) }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (cell, value) in w.values.entries() {
+        let p = w.properties.get(cell.property)?
+        value.check()?
+        assert w.pages.get(cell.row)?.parent == .Database(p.database)
+        assert_names(w, cell.property, value)?
+        assert !is_empty_value(value)
+        if p.kind is .Relation { single, pair, .. } && value is .Relation(pages) {
+            assert !single || pages.len() == 1
+            if pair is .Some(other) {
+                for page in pages { assert related_pages(w.values.get_cloned(Cell { row: page, property: other })).contains(cell.row) }
+            }
+        }
+    }
+    let views = w.views.values_view()
+    for i in 0..views.len() {
+        let v = views[i]
+        v.check()?
+        assert w.blocks.get(v.block)?.kind is .Database { database, .. } && database == v.database
+        for j in 0..i { assert v.block != views[j].block || v.order != views[j].order }
+        let named = [s.property for s in v.sorts]
+        for p in v.properties { named.push(p.property) }
+        for rule in v.colors { if rule.target is .Cell(property) { named.push(property) } }
+        let filters: Vec<Filter> = [v.filter.clone()]
+        for rule in v.colors { filters.push(rule.filter.clone()) }
+        while (try filters.pop()).ok() is .Some(filter) {
+            match filter {
+                .All(inner) | .Any(inner) => for f in inner { filters.push(f.clone()) }
+                .Rule { property, condition } => {
+                    named.push(property)
+                    if condition is .Contains(value) { assert_names(w, property, value)? }
+                }
+            }
+        }
+        for grouping in [v.group.clone(), v.subgroup.clone()] {
+            let .Some(g) = grouping else { continue }
+            named.push(g.property)
+            for state in g.groups {
+                match state.key {
+                    .Choice(choice) => assert_names(w, g.property, .Select(choice))?
+                    .Page(page) => assert_names(w, g.property, .Relation([page]))?
+                    _ => {}
+                }
+            }
+        }
+        for property in named { assert w.properties.get(property)?.database == v.database }
+        if v.parent_item is .Some(property) {
+            assert w.properties.get(property)?.kind is .Relation { database, single: true, .. } && database == v.database
+            for row in w.pages.keys_view() {
+                let (at, steps) = (row, 0u64)
+                while w.values.get_view(Cell { row: at, property }) is .Some(.Relation(above)) {
+                    assert steps < w.pages.len()
+                    at = above[0]
+                    steps += 1
+                }
+            }
+        }
+    }
+    let orders: Map<Parent, Set<OrderKey>> = Map.new()
+    for p in w.pages.values_view() { assert add_page_order(mut orders, p.parent, p.order) }
+    assert w.page_orders == orders
+}
+
+/// Checks that `records` has every record that differs between the workspaces, once.
+priv fn assert_records(before: Workspace, after: Workspace, records: [RecordId]) {
+    let listed: Set<RecordId> = Set.new()
+    for id in records { assert listed.insert(id) }
+    for w in [before.clone(), after.clone()] {
+        for record in all_records(w) {
+            let id = record.id()
+            if before.record(id) != after.record(id) { assert listed.contains(id) }
+        }
     }
 }
 
 /// Checks the rules in the documentation of `Workspace`.
-priv fn assert_rules(w: Workspace) fails { Error } {
+priv fn assert_rules(w: Workspace) fails { Error, NotFound } {
     let pages = w.pages.values_view()
     for i in 0..pages.len() {
         let p = pages[i]
         p.check()?
         let (at, steps) = (p.parent, 0u64)
-        while at is .Page(above) {
+        while at != .Root {
+            let above = match at {
+                .Database(database) => w.databases.get(database)?.page
+                .Page(page) => page
+                .Root => p.id
+            }
             assert w.pages.contains(above) && steps < pages.len()
             at = if w.pages.get_view(above) is .Some(next) { next.parent } else { .Root }
             steps += 1
@@ -449,6 +783,7 @@ priv fn assert_rules(w: Workspace) fails { Error } {
             for c in blocks { if c.parent == .Some(b.id) { columns += 1 } }
             assert columns > 0
         }
+        if b.kind is .Database { database, .. } { assert w.databases.contains(database) }
         if b.kind is .Subpage(page) {
             assert w.pages.get_view(page) is .Some(p) && p.parent == .Page(b.page)
         }
@@ -457,28 +792,46 @@ priv fn assert_rules(w: Workspace) fails { Error } {
             assert !(b.kind is .Subpage(_)) || b.kind != blocks[j].kind
         }
     }
+    assert_database_rules(w)?
 }
 
 test "random operations undone one by one restore each state, and redone repeat it" (seed: u64) {
     let rng = std.rand.Rng { state: seed }
-    let w = Workspace {}
-    let h = History {}
+    let w = Workspace.new()
+    w.apply(.CreatePage(new_page(0, .Root, "A")?))?
+    w.apply(.CreateDatabase { database: Database { id: database_id(0), page: page_id(0) }, title: new_property(0, 0, "A", .Title)? })?
+    w.apply(.CreateProperty { property: new_property(1, 0, "B", .Id { prefix: "" })?, pair: .None })?
+    w.apply(.CreateProperty {
+        property: new_property(2, 0, "C", relation(0, false, .Some(3)))?
+        pair: .Some(new_property(3, 0, "D", relation(0, false, .Some(2)))?)
+    })?
+    let h = History.new()
     let states: Vec<Workspace> = [w.clone()]
-    let applied = Vec.filled<u64>(10, 0)
-    let refused = Vec.filled<u64>(10, 0)
-    for i in 0..1500 {
-        let operation = random_operation(mut rng, time(i.to_i64() + 1))?
+    let applied = Vec.filled<u64>(23, 0)
+    let refused = Vec.filled<u64>(23, 0)
+    let inverses: Vec<Operation> = []
+    for i in 0..4000 {
+        // An inverse out of its time is one more operation that must keep the rules.
+        let stale = !inverses.is_empty() && rng.below(12) == 0
+        let operation = if stale { inverses[rng.below(inverses.len())].clone() } else { random_operation(mut rng, w, time(i.to_i64() + 1))? }
         let kind = operation_index(operation)
-        if (try h.apply(mut w, [move operation])).is_ok() {
+        let before = states[states.len() - 1]
+        if (try h.apply(mut w, [move operation])).ok() is .Some(changes) {
             applied[kind] += 1
             assert_rules(w)?
+            assert_records(before, w, changes[0].records)
+            if changes[0].inverse is .SetRecords { .. } { inverses.push(changes[0].inverse.clone()) }
             states.push(w.clone())
         } else {
             refused[kind] += 1
-            assert w == states[states.len() - 1]
+            assert w == before
         }
     }
-    for kind in 0..10 { assert applied[kind] > 0 && refused[kind] > 0 }
+    for kind in 0..23 { assert applied[kind] > 0 && refused[kind] > 0 }
+
+    let loaded = Workspace.new()
+    loaded.apply(.SetRecords { write: all_records(w), erase: [] })?
+    assert loaded == w
 
     let last = states.len() - 1
     for i in 0..last {

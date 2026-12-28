@@ -52,10 +52,27 @@ pub enum Error {
     Columns
     /// A `Subpage` block away from the parent of its page, or a second one for the same page.
     Subpage
-    /// Deleting a page that is in the trash, or restoring one that isn't.
+    /// Deleting a page or database that is in the trash, restoring one that isn't, or changing
+    /// `deleted_at` in an `EditDatabase`.
     Trash
-    /// Erasing a page that still has blocks, child pages or a `Subpage` block.
+    /// Erasing a page that still has blocks, child pages, databases or a `Subpage` block.
     PageInUse
+    /// Converting a `Database` block that still has views.
+    BlockInUse
+    /// A row taken out of its database, a page made a row, or a database, property or view moved to
+    /// another owner.
+    Owner
+    /// A database without a `Title` property, or with more than one.
+    Title
+    /// A property changed to another type, or a relation changed to another database or pair.
+    PropertyKind
+    /// A value for a property that is automatic, calculated, a `Title` or a `Button`.
+    ReadOnly
+    /// A value of another type than the property's, or an empty one where there should be none.
+    Value
+    /// More pages than a relation accepts, two sides that don't match, or a `parent_item` that isn't
+    /// a single relation to the view's own database.
+    Relation
 }
 
 @derive(Copy, Eq, Show)
