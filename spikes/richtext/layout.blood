@@ -1,0 +1,180 @@
+namespace richtext
+
+pub const SIZE_PT: f32 = 18.0
+pub const FACE_ITALIC: u8 = ui.FACE_USER
+pub const FACE_BOLD_ITALIC: u8 = 17
+
+/// Where the caret can stand: before byte `at` of the text, on `line`, `x` in 1/64 pt.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: u64, pub line: u64, pub x: i64 }
+
+/// A paragraph set in lines. Item `i` of `rich` covers the text from `cuts[i]` to `cuts[i + 1]`.
+pub struct Layout {
+    pub rich: ui.tokens.RichDoc
+    pub out: ui.tokens.RichLayout
+    pub cuts: Vec<u64>
+    pub stops: Vec<Stop>
+}
+
+pub const FACES: [u8; 5] = [ui.FACE_REGULAR, ui.FACE_BOLD, ui.FACE_MONO, FACE_ITALIC, FACE_BOLD_ITALIC]
+
+/// Widths of the characters of one text and of each pair of neighbours, read from the window's
+/// fonts beforehand: a `RichMeasurer` cannot ask the window. Pairs carry the kerning.
+pub struct FontTable {
+    priv widths: Map<str, i64>
+    pub metrics: [ui.FontMetrics; 5]
+}
+
+priv fn width_key(face: u8, text: str) -> str { "$face:$text" }
+
+pub fn FontTable.read<Msg>(mut v: ui.View<Msg>, d: Doc, metrics: [ui.FontMetrics; 5]) -> FontTable {
+    let widths: Map<str, i64> = Map.new()
+    let len = d.text.len()
+    let prev: u64 = 0
+    let at: u64 = 0
+    while at < len {
+        let next = ui.edit_step(d.text, 0, len, at, true, .Grapheme)
+        let face = face_of(style_at(d, at))
+        for from in [prev, at] {
+            let piece = d.text[from..next].clone()
+            let w = v.measure_text(piece, ui.Font.sized(SIZE_PT, face))
+            widths.insert(width_key(face, piece), to_pt64(w))
+        }
+        prev = at
+        at = next
+    }
+    FontTable { widths: move widths, metrics }
+}
+
+impl ui.tokens.RichMeasurer for FontTable {
+    fn measure_text(m: FontTable, text: view str, style: ui.tokens.TextStyle) -> i64 {
+        let face = face_of(style)
+        let total: i64 = 0
+        let prev: u64 = 0
+        let at: u64 = 0
+        while at < text.len() {
+            let next = ui.edit_step(text, 0, text.len(), at, true, .Grapheme)
+            total += m.widths.lookup(width_key(face, text[prev..next])) ?? 0
+            if at > 0 { total -= m.widths.lookup(width_key(face, text[prev..at])) ?? 0 }
+            prev = at
+            at = next
+        }
+        total
+    }
+
+    fn metrics(m: FontTable, style: ui.tokens.TextStyle) -> ui.tokens.RichFontMetrics {
+        let face = face_of(style)
+        let found = m.metrics[0]
+        for i in 0..FACES.len() {
+            if FACES[i] == face { found = m.metrics[i] }
+        }
+        ui.tokens.RichFontMetrics {
+            ascent: to_pt64(found.ascent), descent: to_pt64(found.descent)
+            leading: to_pt64(found.leading), cap_height: to_pt64(found.cap_height)
+        }
+    }
+}
+
+priv fn to_pt64(pt: f32) -> i64 { ui.tokens.Pt64.from_f32(pt).raw }
+
+pub fn face_of(style: ui.tokens.TextStyle) -> u8 {
+    if style.font is .Mono { return ui.FACE_MONO }
+    match (style.weight > 400, style.is_italic()) {
+        (true, true) => FACE_BOLD_ITALIC
+        (true, false) => ui.FACE_BOLD
+        (false, true) => FACE_ITALIC
+        (false, false) => ui.FACE_REGULAR
+    }
+}
+
+priv fn style_at(d: Doc, at: u64) -> ui.tokens.TextStyle {
+    let flags = (if d.has(.Italic, at) { ui.tokens.TEXT_FLAG_ITALIC } else { 0 })
+        | (if d.has(.Strike, at) { ui.tokens.TEXT_FLAG_STRIKETHROUGH } else { 0 })
+        | (if d.has(.Link, at) { ui.tokens.TEXT_FLAG_UNDERLINE } else { 0 })
+    ui.tokens.TextStyle {
+        size: ui.tokens.Pt64.from_f32(SIZE_PT)
+        font: if d.has(.Code, at) { .Mono } else { .Ui }
+        weight: if d.has(.Bold, at) { 700 } else { 400 }
+        flags
+    }
+}
+
+pub fn lay_out<M: ui.tokens.RichMeasurer>(d: Doc, width: f32, m: M) -> Layout {
+    let len = d.text.len()
+    let cuts: Vec<u64> = [0, len]
+    for mark in d.marks {
+        for at in [mark.start, mark.end] {
+            if !cuts.contains(at) { cuts.push(at) }
+        }
+    }
+    cuts.sort()
+    let rich = ui.tokens.RichDoc.new()
+    let out = ui.tokens.RichLayout.new()
+    for i in 1..cuts.len() {
+        let slot = rich.push_style(style_at(d, cuts[i - 1])).unwrap_or(0)
+        let _ = rich.push_text(d.text[cuts[i - 1]..cuts[i]], slot)
+    }
+    let _ = ui.tokens.layout_rich(rich, to_pt64(width), m, mut out)
+
+    let stops: Vec<Stop> = []
+    for li in 0..out.lines.len() {
+        let line = out.lines[li]
+        for ri in line.run_start..line.run_start + line.run_len {
+            let run = out.runs[ri.to_u64()]
+            let (start, n) = (run.byte_start.to_u64(), run.byte_len.to_u64())
+            let style = rich.styles[run.style_ix.to_u64()]
+            let k: u64 = 0
+            loop {
+                let w = ui.tokens.RichMeasurer.measure_text(m, d.text[start..start + k], style)
+                stops.push(Stop { at: start + k, line: li, x: run.x + w })
+                if k == n { break }
+                k = ui.edit_step(d.text, start, n, k, true, .Grapheme)
+            }
+        }
+    }
+    if stops.is_empty() { stops.push(Stop { at: 0, line: 0, x: 0 }) }
+    Layout { rich: move rich, out: move out, cuts: move cuts, stops: move stops }
+}
+
+/// The last stop at or before `at`. Spaces dropped at a line break have no stop of their own.
+pub fn Layout.stop_of(l: Layout, at: u64) -> Stop {
+    let found = l.stops[0]
+    for s in l.stops {
+        if s.at <= at { found = s }
+    }
+    found
+}
+
+/// The stop on `line` nearest to `x`.
+pub fn Layout.nearest(l: Layout, line: u64, x: i64) -> Stop {
+    let best = l.stops[0]
+    let gap = std.i64.MAX
+    for s in l.stops {
+        let d = if s.x > x { s.x - x } else { x - s.x }
+        if s.line == line && d < gap { best = s; gap = d }
+    }
+    best
+}
+
+pub fn Layout.hit(l: Layout, x: f32, y: f32) -> u64 {
+    let line: u64 = 0
+    for i in 1..l.out.lines.len() {
+        if to_pt64(y) >= l.out.lines[i].y { line = i }
+    }
+    l.nearest(line, to_pt64(x)).at
+}
+
+/// The first or last stop of the line `at` is on.
+pub fn Layout.edge(l: Layout, at: u64, right: bool) -> u64 {
+    l.nearest(l.stop_of(at).line, if right { std.i64.MAX } else { 0 }).at
+}
+
+/// The byte one line above or below `at`, keeping to column `x`.
+pub fn Layout.beside(l: Layout, at: u64, down: bool, x: i64) -> u64 {
+    let line = l.stop_of(at).line
+    if down {
+        if line + 1 < l.out.lines.len() { l.nearest(line + 1, x).at } else { l.edge(at, true) }
+    } else {
+        if line > 0 { l.nearest(line - 1, x).at } else { l.edge(at, false) }
+    }
+}

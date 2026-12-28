@@ -1,0 +1,126 @@
+namespace richtext
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Bold, Italic, Strike, Code, Link }
+
+/// Byte range `start..end` of `Doc.text`; `url` is only used by `Link`.
+@derive(Eq)
+pub struct Mark {
+    pub kind: Kind
+    pub start: u64
+    pub end: u64
+    pub url: str = ""
+}
+
+@derive(Eq)
+pub struct Doc {
+    pub text: str = ""
+    pub marks: Vec<Mark> = []
+}
+
+@derive(Eq)
+pub struct Editor {
+    pub doc: Doc = Doc {}
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
+/// One caret move, as `ui.edit_key` reads it from the keyboard.
+@derive(Copy)
+pub struct Move {
+    pub right: bool
+    pub unit: ui.CaretUnit = .Grapheme
+    pub extend: bool = false
+}
+
+pub fn Doc.append(mut d: Doc, text: str, kinds: Vec<Kind>, url: str) {
+    let start = d.text.len()
+    d.text.push(text)
+    let end = d.text.len()
+    for kind in kinds {
+        let link = if kind is .Link { url.clone() } else { "" }
+        d.marks.push(Mark { kind, start, end, url: move link })
+    }
+}
+
+pub fn Doc.has(d: Doc, kind: Kind, at: u64) -> bool {
+    for m in d.marks {
+        if m.kind == kind && m.start <= at && at < m.end { return true }
+    }
+    false
+}
+
+/// Replaces `from..to`. Replaced text takes the marks of the first byte it replaces. Text inserted
+/// at the end of a mark joins it, except for `Link`; text inserted at its start never does.
+pub fn Doc.replace(mut d: Doc, from: u64, to: u64, text: str) {
+    let added = text.len()
+    let removed = to - from
+    let next = d.text[0..from].clone()
+    next.push(text)
+    next.push(d.text[to..d.text.len()])
+    d.text = move next
+
+    let marks: Vec<Mark> = []
+    for m in d.marks {
+        let inherits = if from < to { m.start <= from && from < m.end } else {
+            m.start < from && (from < m.end || (from == m.end && !(m.kind is .Link)))
+        }
+        let start = if inherits || m.start < from { m.start }
+            else if m.start > to { m.start - removed + added }
+            else { from + added }
+        let end = if m.end > to || (m.end == to && inherits) { m.end - removed + added }
+            else if inherits { from + added }
+            else if m.end > from { from }
+            else { m.end }
+        if start < end { join(mut marks, Mark { kind: m.kind, start, end, url: m.url.clone() }) }
+    }
+    d.marks = move marks
+}
+
+/// Adds `m`, merging it with the marks of the same kind and link that it touches.
+priv fn join(mut marks: Vec<Mark>, move m: Mark) {
+    let kept: Vec<Mark> = []
+    for o in marks {
+        if o.kind == m.kind && o.url == m.url && o.start <= m.end && m.start <= o.end {
+            m.start = std.num.min(m.start, o.start)
+            m.end = std.num.max(m.end, o.end)
+        } else {
+            kept.push(o.clone())
+        }
+    }
+    kept.push(move m)
+    marks = move kept
+}
+
+pub fn Editor.start(e: Editor) -> u64 { std.num.min(e.anchor, e.caret) }
+pub fn Editor.end(e: Editor) -> u64 { std.num.max(e.anchor, e.caret) }
+
+pub fn Editor.place(mut e: Editor, at: u64, extend: bool) {
+    e.caret = ui.edit_snap(e.doc.text, 0, e.doc.text.len(), at)
+    if !extend { e.anchor = e.caret }
+}
+
+pub fn Editor.step(mut e: Editor, by: Move) {
+    let to = if !by.extend && by.unit is .Grapheme && e.anchor != e.caret {
+        if by.right { e.end() } else { e.start() }
+    } else {
+        ui.edit_step(e.doc.text, 0, e.doc.text.len(), e.caret, by.right, by.unit)
+    }
+    e.place(to, by.extend)
+}
+
+pub fn Editor.insert(mut e: Editor, text: str) {
+    let (from, to) = (e.start(), e.end())
+    e.doc.replace(from, to, text)
+    let at = from + text.len()
+    let len = e.doc.text.len()
+    // Inserted text can fuse with a combining mark after it; the caret then goes past the cluster.
+    e.caret = if ui.edit_snap(e.doc.text, 0, len, at) == at { at }
+        else { ui.edit_step(e.doc.text, 0, len, at, true, .Grapheme) }
+    e.anchor = e.caret
+}
+
+pub fn Editor.erase(mut e: Editor, right: bool, unit: ui.CaretUnit) {
+    if e.anchor == e.caret { e.step(Move { right, unit, extend: true }) }
+    e.insert("")
+}
