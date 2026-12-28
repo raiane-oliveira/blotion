@@ -1,0 +1,69 @@
+namespace spike.store
+
+@derive(sql.Row, Eq, Show)
+pub struct Page {
+    pub id: i64,
+    pub title: str,
+    pub body: str,
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "create_page",
+            up: """
+                CREATE TABLE page(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);
+                CREATE VIRTUAL TABLE page_fts USING fts5(
+                    title, body, content='page', content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                CREATE TRIGGER page_insert AFTER INSERT ON page BEGIN
+                    INSERT INTO page_fts(rowid, title, body) VALUES(new.id, new.title, new.body);
+                END;
+                CREATE TRIGGER page_delete AFTER DELETE ON page BEGIN
+                    INSERT INTO page_fts(page_fts, rowid, title, body)
+                    VALUES('delete', old.id, old.title, old.body);
+                END;
+                CREATE TRIGGER page_update AFTER UPDATE ON page BEGIN
+                    INSERT INTO page_fts(page_fts, rowid, title, body)
+                    VALUES('delete', old.id, old.title, old.body);
+                    INSERT INTO page_fts(rowid, title, body) VALUES(new.id, new.title, new.body);
+                END;
+                """,
+        },
+    ]
+}
+
+/// `sql.sqlite.Open` leaves the writer at `synchronous = NORMAL`, and the setting is per
+/// connection, so this runs after every open.
+pub fn setup() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 {
+        fail sql.Error.Internal
+    }
+    let _ = sql.migrate(migrations())?
+}
+
+pub fn save(page: Page) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO page(id, title, body) VALUES(${page.id}, ${page.title}, ${page.body})".exec()?
+}
+
+pub fn load_all() -> Vec<Page> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, body FROM page ORDER BY id".query_as<Page>()?
+}
+
+pub fn search(query: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    let rows = sql"SELECT rowid AS id FROM page_fts WHERE page_fts MATCH $query ORDER BY rowid"
+        .query_as<Id>()?
+    for row in rows {
+        ids.push(row.id)
+    }
+    move ids
+}
+
+@derive(Copy, sql.Row)
+struct Id {
+    id: i64,
+}

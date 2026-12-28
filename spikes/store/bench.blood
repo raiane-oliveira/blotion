@@ -1,0 +1,61 @@
+namespace spike.store.bench
+
+const ROWS: i64 = 10_000
+const SINGLE_COMMITS: i64 = 200
+
+/// `blood run --release spike.store.bench.main [-- <db>]`. A database path that is given is
+/// left on disk for inspection with other tools.
+pub fn main() fails { sql.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let temp = std.r#test.TempDir.with_prefix("spike-store-bench-")?
+        defer { let _ = try std.r#test.TempDir.close(move temp) }
+        let path = if args.len() > 0 { args[0].clone() } else { temp.join("bench.db")? }
+
+        let start = std.perf.now_ns()
+        provide { sql.sqlite.Open(path, .{}) } {
+            spike.store.setup()?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    for id in 1..=ROWS {
+                        spike.store.save(page(id))?
+                    }
+                }
+            })?
+        }
+        report("write ${ROWS} rows, one transaction", start)?
+
+        let start = std.perf.now_ns()
+        provide { sql.sqlite.Open(path, .{}) } {
+            spike.store.setup()?
+            let pages = spike.store.load_all()?
+            report("reopen and read ${pages.len()} rows", start)?
+
+            let start = std.perf.now_ns()
+            let hits = spike.store.search("programacao")?
+            report("search matching ${hits.len()} rows", start)?
+
+            for (mode, first) in [("FULL", ROWS + 1), ("NORMAL", ROWS + 1 + SINGLE_COMMITS)] {
+                sql.sqlite.Sqlite.pragma_exec("synchronous = $mode")?
+                let start = std.perf.now_ns()
+                for id in first..first + SINGLE_COMMITS {
+                    spike.store.save(page(id))?
+                }
+                report("${SINGLE_COMMITS} single-row commits, $mode", start)?
+            }
+        }
+    }
+}
+
+priv fn page(id: i64) -> spike.store.Page {
+    spike.store.Page {
+        id,
+        title: "Página $id",
+        body: "Anotações sintéticas sobre programação, número $id ✅",
+    }
+}
+
+priv fn report(label: str, start: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    std.sys.Stdio.write_out("$label: $ms ms\n")?
+}
