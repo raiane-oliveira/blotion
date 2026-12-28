@@ -1,5 +1,188 @@
 namespace app
 
-test "banner has name and version" {
-    assert banner() == "Blotion 0.1.0\n"
+/// A desktop whose portal answers `answer` about the theme.
+priv layer Desktop(answer: str): std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code(0), stdout: answer.clone(), stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn open_sample() -> State needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, OpenError, core.Error } {
+    create_database()?
+    let s = State { session: Session { path: DB }, preferences: .Some("/config/blotion/preferences.json") }
+    s.open_database(DB)
+    s
+}
+
+priv fn open_scene(s: State) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1100.0, 720.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w
+}
+
+/// Gives `input` to the window, and to the app the messages that come from it.
+priv fn send(mut w: ui.Scene<Msg>, mut s: State, input: ui.Input) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let sent: Vec<Msg> = []
+    w.input_with(mut sent, input, { _, mut v => draw(s, mut v) }, { mut sent, move msg, move cmds => sent.push(msg); move cmds })
+    for msg in sent { assert !quits(mut s, msg) }
+    w.invalidate()
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+/// Whether the app quits after `msg`.
+priv fn quits(mut s: State, msg: Msg) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, msg, mut cmds)
+    cmds.pop() is .Some(.Quit)
+}
+
+test "clicks and shortcuts open pages, expand the tree and change favorites" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+        provide { std.sys.SimFs } {
+            let s = open_sample()?
+            assert s.navigation.current == .Some(page_id(1))
+            let w = open_scene(s)
+            let sidebar = ui.key("root").child("app").child("sidebar").child("pages")
+            let first = sidebar.child("tree").child(page_id(1).uuid.text())
+            let main = ui.key("root").child("app").child("main").child("top")
+            send(mut w, mut s, .Activate { id: first.child("arrow") })
+            assert s.tree.len() == 4 && s.navigation.current == .Some(page_id(1))
+            send(mut w, mut s, .Activate { id: sidebar.child("tree").child(page_id(3).uuid.text()) })
+            assert s.navigation.current == .Some(page_id(3))
+            send(mut w, mut s, .Activate { id: main.child("back") })
+            assert s.navigation.current == .Some(page_id(1))
+            send(mut w, mut s, .Key { key: .Right, mods: ui.Mods { opt: true } })
+            assert s.navigation.current == .Some(page_id(3))
+            send(mut w, mut s, .Key { key: .Left, mods: ui.Mods { opt: true } })
+            assert s.navigation.current == .Some(page_id(1))
+            send(mut w, mut s, .Activate { id: main.child("favorite") })
+            assert s.favorites == [page_id(1)] && favorite_pages(Session.open(DB)?.workspace) == [page_id(1)]
+            send(mut w, mut s, .Key { key: .Char('z'), mods: ui.Mods { ctrl: true } })
+            assert s.favorites == []
+            send(mut w, mut s, .Key { key: .Char('z'), mods: ui.Mods { ctrl: true, shift: true } })
+            send(mut w, mut s, .Activate { id: main.child("forward") })
+            send(mut w, mut s, .Activate { id: sidebar.child("favorites").child(page_id(1).uuid.text()) })
+            assert s.navigation.current == .Some(page_id(1))
+        }
+    }
+}
+
+test "an empty database offers its first page, and undoing it returns to the start" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            let s = State { session: Session { path: DB } }
+            s.open_database(DB)
+            assert s.open_error == .None && s.tree.is_empty() && s.navigation.current == .None
+            assert !quits(mut s, .CreatePage)
+            assert s.tree.len() == 1 && s.navigation.current == .Some(s.tree[0].page)
+            assert Session.open(DB)?.workspace.pages.len() == 1
+            assert !quits(mut s, .Undo)
+            assert s.tree.is_empty() && s.navigation.current == .None && Session.open(DB)?.workspace.pages.is_empty()
+        }
+    }
+}
+
+test "a database that can't be opened shows only the error, and can be tried again" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            std.sys.Fs.rename(DB, "/data/good.db")?
+            std.sys.write_text(DB, std.text.join(["isto não é um banco\n" for _ in 0..500], ""))?
+            let s = State { session: Session { path: DB } }
+            s.open_database(DB)
+            assert s.open_error == .Some(.Unreadable)
+            let w = open_scene(s)
+            std.sys.Fs.rename("/data/good.db", DB)?
+            let retry = ui.key("root").child("message").child("text").child("action")
+            send(mut w, mut s, .Activate { id: retry })
+            assert s.open_error == .None && s.tree.len() == 2
+            assert quits(mut s, .Close)
+        }
+    }
+}
+
+test "the window doesn't close with unsaved changes unless the user says so" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+        provide { std.sys.SimFs } {
+            let s = open_sample()?
+            std.sys.Fs.rename(DB, "/data/moved.db")?
+            assert !quits(mut s, .ToggleFavorite(page_id(1)))
+            assert !quits(mut s, .Close)
+            assert s.closing && s.session.pending.len() == 1
+
+            let w = open_scene(s)
+            send(mut w, mut s, .Key { key: .Escape })
+            assert !s.closing && s.session.pending.len() == 1
+
+            assert !quits(mut s, .Close)
+            assert !quits(mut s, .Save)
+            std.sys.Fs.rename("/data/moved.db", DB)?
+            assert quits(mut s, .Save)
+            assert favorite_pages(Session.open(DB)?.workspace) == [page_id(1)]
+
+            std.sys.Fs.rename(DB, "/data/moved.db")?
+            assert !quits(mut s, .ToggleFavorite(page_id(1)))
+            assert !quits(mut s, .Close)
+            assert quits(mut s, .CloseWithoutSaving)
+        }
+    }
+}
+
+test "the theme follows the desktop until the user chooses one, which is kept" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 1\n") } {
+        provide { std.sys.SimFs } {
+            let s = open_sample()?
+            let file = s.preferences ?? ""
+            assert !s.is_dark() && read_theme(file) == .System
+            assert !quits(mut s, .WindowChanged(true))
+            assert s.is_dark()
+            for (theme, dark) in [(ThemeChoice.Light, false), (.Dark, true), (.System, true)] {
+                assert !quits(mut s, .ChooseTheme(theme))
+                assert s.is_dark() == dark && read_theme(file) == theme && s.notice == .None
+            }
+            std.sys.write_text(file, "{")?
+            assert read_theme(file) == .System
+            std.sys.write_text("/config/file", "")?
+            s.preferences = .Some("/config/file/preferences.json")
+            assert !quits(mut s, .ChooseTheme(.Light))
+            assert !s.is_dark() && s.notice.is_some()
+        }
+    }
+}
+
+test "files go where the XDG variables say" {
+    provide { std.sys.Env.Test } {
+        assert default_database() == .None
+        std.sys.Env.TestControl.set("HOME", "/home/ana")
+        assert default_database() == .Some("/home/ana/.local/share/blotion/blotion.db")
+        assert preferences_file() == .Some("/home/ana/.config/blotion/preferences.json")
+        std.sys.Env.TestControl.set("XDG_DATA_HOME", "/dados")
+        std.sys.Env.TestControl.set("XDG_CONFIG_HOME", "relativo")
+        assert default_database() == .Some("/dados/blotion/blotion.db")
+        assert preferences_file() == .Some("/home/ana/.config/blotion/preferences.json")
+    }
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// As WCAG defines it.
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+test "text is readable on every background of both themes" {
+    for dark in [false, true] {
+        let p = Palette.of(dark)
+        for background in [p.page, p.sidebar, p.hover, p.selected, p.notice, p.error] { assert contrast(p.text, background) >= 7.0 }
+        for background in [p.page, p.sidebar, p.hover] { assert contrast(p.muted, background) >= 4.5 }
+    }
 }

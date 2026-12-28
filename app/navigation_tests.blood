@@ -1,0 +1,45 @@
+namespace app
+
+test "back and forward go through the pages in the order they were opened" {
+    let w = sample()?
+    let n = Navigation {}
+    assert !n.can_go_back(w) && !n.can_go_forward(w)
+    n.go_back(w)
+    assert n.current == .None
+    for page in [1u64, 2, 2, 3] { n.open(page_id(page)) }
+    n.go_back(w)
+    assert n.current == .Some(page_id(2))
+    n.go_back(w)
+    assert n.current == .Some(page_id(1)) && !n.can_go_back(w) && n.can_go_forward(w)
+    n.go_forward(w)
+    n.go_forward(w)
+    assert n.current == .Some(page_id(3)) && !n.can_go_forward(w)
+    n.go_back(w)
+    n.open(page_id(4))
+    assert !n.can_go_forward(w)
+    n.go_back(w)
+    assert n.current == .Some(page_id(2))
+}
+
+test "pages in the trash are skipped, and return to the history once restored" {
+    let w = sample()?
+    let n = Navigation {}
+    for page in [1u64, 4, 5] { n.open(page_id(page)) }
+    // 4 is inside 3.
+    let _ = w.apply(.DeletePage { page: page_id(3), at: time(2) })?
+    n.go_back(w)
+    assert n.current == .Some(page_id(1))
+    n.go_forward(w)
+    assert n.current == .Some(page_id(5))
+    let _ = w.apply(.RestorePage(page_id(3)))?
+    n.go_back(w)
+    assert n.current == .Some(page_id(4))
+}
+
+test "going back never stays on the same page" {
+    let w = sample()?
+    let n = Navigation {}
+    for page in [1u64, 2, 1] { n.open(page_id(page)) }
+    let _ = w.apply(.DeletePage { page: page_id(2), at: time(2) })?
+    assert !n.can_go_back(w)
+}

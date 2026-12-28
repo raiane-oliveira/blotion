@@ -1,0 +1,62 @@
+namespace app
+
+/// A page that shows in the tree. `depth` is how many pages are above it.
+@derive(Copy, Eq, Show)
+pub struct TreeRow {
+    pub page: core.PageId
+    pub depth: u64
+    pub has_children: bool
+    pub expanded: bool
+}
+
+/// The pages of the sidebar, from top to bottom: those at the root, and the children of the ones in
+/// `expanded`. Pages in the trash and rows of databases are left out, along with all below them.
+pub fn visible_tree(w: core.Workspace, expanded: Set<core.PageId>) -> Vec<TreeRow> {
+    let children: Map<core.Parent, Vec<(core.OrderKey, core.PageId)>> = Map.new()
+    for p in w.pages.values_view() {
+        if p.deleted_at.is_none() && !(p.parent is .Database(_)) { children.push_entry(p.parent, (p.order.clone(), p.id)) }
+    }
+    let rows: Vec<TreeRow> = []
+    // The next page to show is the last one.
+    let waiting: Vec<(core.PageId, u64)> = []
+    let parent: core.Parent = .Root
+    let depth: u64 = 0
+    loop {
+        if children.remove(parent) is .Some(pages) {
+            pages.sort()
+            for i in 0..pages.len() { waiting.push((pages[pages.len() - 1 - i].1, depth)) }
+        }
+        let .Ok((page, at)) = try waiting.pop() else { return rows }
+        let has_children = children.contains(.Page(page))
+        let open = has_children && expanded.contains(page)
+        rows.push(TreeRow { page, depth: at, has_children, expanded: open })
+        // A parent that was already taken from `children` adds nothing.
+        parent = if open { .Page(page) } else { .Root }
+        depth = at + 1
+    }
+}
+
+/// The favorite pages in their order, without those in the trash.
+pub fn favorite_pages(w: core.Workspace) -> Vec<core.PageId> {
+    let found: Vec<(core.OrderKey, core.PageId)> = []
+    for p in w.pages.values_view() {
+        if p.favorite is .Some(order) && !w.in_trash(p.id) { found.push((order.clone(), p.id)) }
+    }
+    found.sort()
+    [f.1 for f in found]
+}
+
+/// The operation that puts the page after the other favorites, or takes it out of them.
+pub fn toggle_favorite(w: core.Workspace, page: core.PageId) -> core.Operation fails { core.Error } {
+    let .Some(p) = w.pages.get_view(page) else { fail .NotFound }
+    let order: Option<core.OrderKey> = .None
+    if p.favorite.is_none() {
+        let last: Option<core.OrderKey> = .None
+        for other in w.pages.values_view() { if other.favorite > last { last = other.favorite.clone() } }
+        order = .Some(core.OrderKey.between(last, .None)?)
+    }
+    // Being a favorite isn't part of the page's content, so the time of the last edit stays.
+    .EditPage { page, edit: .Favorite(move order), at: p.edited_at }
+}
+
+pub fn title_of(page: core.Page) -> str { if page.title.trim().is_empty() { "Sem título" } else { page.title.clone() } }

@@ -1,0 +1,79 @@
+namespace app
+
+priv fn page_id(n: u64) -> core.PageId { core.PageId { uuid: std.Uuid.v7_from(n, 0, 0) } }
+priv fn time(ns: i64) -> std.time.Timestamp { std.time.Timestamp { ns } }
+
+/// The creation of the page `n`, titled "Página n".
+priv fn create(n: u64, parent: core.Parent, order: str) -> core.Operation fails { core.Error } {
+    .CreatePage(core.Page {
+        id: page_id(n), parent, order: core.OrderKey.parse(order)?, title: "Página $n", created_at: time(1), edited_at: time(1)
+    })
+}
+
+/// 1 has 3 and 2, in this order, and 3 has 4. 5 comes after 1, and has the database with the row 6,
+/// which has 7.
+priv fn sample_operations() -> Vec<core.Operation> fails { core.Error } {
+    let database = core.DatabaseId { uuid: std.Uuid.v7_from(100, 0, 0) }
+    let title = core.Property {
+        id: core.PropertyId { uuid: std.Uuid.v7_from(101, 0, 0) }, database, order: core.OrderKey.parse("V")?, name: "Nome", kind: .Title
+    }
+    [
+        create(5, .Root, "X")?, create(1, .Root, "B")?, create(2, .Page(page_id(1)), "V")?, create(3, .Page(page_id(1)), "C")?
+        create(4, .Page(page_id(3)), "V")?
+        .CreateDatabase { database: core.Database { id: database, page: page_id(5), title: "Cursos" }, title }
+        create(6, .Database(database), "V")?, create(7, .Page(page_id(6)), "V")?
+    ]
+}
+
+priv fn sample() -> core.Workspace fails { core.Error } {
+    let w = core.Workspace.new()
+    for operation in sample_operations()? { let _ = w.apply(operation.clone())? }
+    w
+}
+
+priv fn row(n: u64, depth: u64, has_children: bool, expanded: bool) -> TreeRow { TreeRow { page: page_id(n), depth, has_children, expanded } }
+
+test "the tree shows the children of the expanded pages, in order, and no database rows" {
+    let w = sample()?
+    let expanded: Set<core.PageId> = Set.new()
+    assert visible_tree(w, expanded) == [row(1, 0, true, false), row(5, 0, false, false)]
+    // 3 is expanded, but inside a page that isn't.
+    expanded.insert(page_id(3))
+    assert visible_tree(w, expanded) == [row(1, 0, true, false), row(5, 0, false, false)]
+    expanded.insert(page_id(1))
+    assert visible_tree(w, expanded) == [
+        row(1, 0, true, true), row(3, 1, true, true), row(4, 2, false, false), row(2, 1, false, false), row(5, 0, false, false)
+    ]
+    expanded.remove(page_id(3))
+    assert visible_tree(w, expanded) == [row(1, 0, true, true), row(3, 1, true, false), row(2, 1, false, false), row(5, 0, false, false)]
+}
+
+test "a page in the trash leaves the tree with all below it, and comes back" {
+    let w = sample()?
+    let expanded: Set<core.PageId> = Set.new()
+    for n in 1..=7 { expanded.insert(page_id(n)) }
+    let before = visible_tree(w, expanded)
+    let _ = w.apply(.DeletePage { page: page_id(3), at: time(2) })?
+    assert visible_tree(w, expanded) == [row(1, 0, true, true), row(2, 1, false, false), row(5, 0, false, false)]
+    let _ = w.apply(.DeletePage { page: page_id(2), at: time(2) })?
+    assert visible_tree(w, expanded) == [row(1, 0, false, false), row(5, 0, false, false)]
+    let _ = w.apply(.RestorePage(page_id(2)))?
+    let _ = w.apply(.RestorePage(page_id(3)))?
+    assert visible_tree(w, expanded) == before
+}
+
+test "favorites keep the order they were added in, and skip the trash" {
+    let w = sample()?
+    assert favorite_pages(w) == []
+    for n in [5u64, 4, 6] { let _ = w.apply(toggle_favorite(w, page_id(n))?)? }
+    assert favorite_pages(w) == [page_id(5), page_id(4), page_id(6)]
+    assert w.pages.get(page_id(5))?.edited_at == time(1)
+    // 4 is inside 1.
+    let _ = w.apply(.DeletePage { page: page_id(1), at: time(2) })?
+    assert favorite_pages(w) == [page_id(5), page_id(6)]
+    let _ = w.apply(.RestorePage(page_id(1)))?
+    let _ = w.apply(toggle_favorite(w, page_id(5))?)?
+    assert favorite_pages(w) == [page_id(4), page_id(6)]
+    let _ = w.apply(toggle_favorite(w, page_id(5))?)?
+    assert favorite_pages(w) == [page_id(4), page_id(6), page_id(5)]
+}
