@@ -1,0 +1,56 @@
+namespace core
+
+@derive(Eq)
+pub enum BlockKind {
+    Paragraph
+    Heading1
+    Heading2
+    Heading3
+    Bulleted
+    Numbered
+    Todo { checked: bool }
+    Toggle
+    Quote
+    Callout { icon: Option<Icon> }
+    Code { language: str }
+    Divider
+    /// Its children are the `Column` blocks.
+    Columns
+    /// `ratio` is the width relative to the sibling columns, in any unit.
+    Column { ratio: f64 }
+    /// The block's text is the caption.
+    Image { asset: AssetHash }
+    Bookmark { url: str, title: str, description: str, favicon: Option<AssetHash> }
+    PageLink { page: PageId }
+    /// The place of a child page inside its parent.
+    Subpage { page: PageId }
+    Database { database: DatabaseId, full_page: bool }
+}
+
+@derive(Eq)
+pub struct Block {
+    pub id: BlockId
+    pub page: PageId
+    pub parent: Option<BlockId> = .None
+    /// Among the blocks with the same page and parent.
+    pub order: OrderKey
+    pub kind: BlockKind
+    pub text: RichText = RichText {}
+    pub color: Option<Color> = .None
+    pub background: Option<Color> = .None
+}
+
+pub fn Block.check(b: Block) fails { Error } {
+    b.text.check()?
+    match b.kind {
+        .Callout(.Some(icon)) => icon.check()?
+        .Code(language) => check_text(language)?
+        .Column(ratio) => if !ratio.is_finite() || ratio <= 0.0 { fail .Number }
+        .Bookmark { url, title, description, .. } => {
+            check_required(url)?
+            check_text(title)?
+            check_text(description)?
+        }
+        _ => {}
+    }
+}

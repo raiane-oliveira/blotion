@@ -1,0 +1,120 @@
+namespace core
+
+/// Dates and times are the ones on the user's calendar and clock, with no time zone.
+@derive(Copy, Eq)
+pub enum When {
+    Day { day: std.time.Date }
+    Time { time: std.time.DateTime }
+    /// Both ends are included.
+    Days { start: std.time.Date, end: std.time.Date }
+    Times { start: std.time.DateTime, end: std.time.DateTime }
+}
+
+@derive(Eq)
+pub struct File { pub asset: AssetHash, pub name: str }
+
+/// In degrees.
+@derive(Copy, Eq)
+pub struct Coordinates { pub latitude: f64, pub longitude: f64 }
+
+/// What a formula or a rollup gives.
+@derive(Eq)
+pub enum Computed {
+    Text { text: str }
+    Number { number: f64 }
+    Checkbox { checked: bool }
+    Date { when: When }
+    List { items: Vec<Computed> }
+}
+
+/// The value of a property in a row, with one variant for each kind of property except `Button`,
+/// which has none. A property without a value has no `Value`.
+///
+/// `Title`, `CreatedTime` and `LastEditedTime` repeat fields of the row's `Page`, and `Rollup` and
+/// `Formula` are calculated.
+@derive(Eq)
+pub enum Value {
+    Title { title: str }
+    Text { text: RichText }
+    Number { number: f64 }
+    Select { choice: ChoiceId }
+    MultiSelect { choices: Vec<ChoiceId> }
+    Status { choice: ChoiceId }
+    Date { when: When }
+    Checkbox { checked: bool }
+    Url { url: str }
+    Email { email: str }
+    Phone { phone: str }
+    Files { files: Vec<File> }
+    CreatedTime { at: std.time.Timestamp }
+    LastEditedTime { at: std.time.Timestamp }
+    CreatedBy { name: str }
+    LastEditedBy { name: str }
+    Id { number: u64 }
+    Relation { pages: Vec<PageId> }
+    Rollup { result: Computed }
+    Formula { result: Computed }
+    Person { names: Vec<str> }
+    Place { text: str, coordinates: Option<Coordinates> }
+}
+
+pub fn Value.check(v: Value) fails { Error } {
+    match v {
+        .Title(text) => check_text(text)?
+        .Text(text) => text.check()?
+        .Number(number) => check_finite(number)?
+        .MultiSelect(choices) => check_unique(choices)?
+        .Date(when) => when.check()?
+        .Url(text) | .Email(text) | .Phone(text) | .CreatedBy(text) | .LastEditedBy(text) => check_required(text)?
+        .Files(files) => for f in files { check_required(f.name)? }
+        .Relation(pages) => check_unique(pages)?
+        .Rollup(result) | .Formula(result) => result.check()?
+        .Person(names) => {
+            for name in names { check_required(name)? }
+            check_unique(names)?
+        }
+        .Place { text, coordinates } => {
+            check_text(text)?
+            if coordinates is .Some(c) {
+                if !(c.latitude >= -90.0 && c.latitude <= 90.0) { fail .Number }
+                if !(c.longitude >= -180.0 && c.longitude <= 180.0) { fail .Number }
+            }
+        }
+        .Select(_) | .Status(_) | .Checkbox(_) | .CreatedTime(_) | .LastEditedTime(_) | .Id(_) => {}
+    }
+}
+
+pub fn Computed.check(c: Computed) fails { Error } {
+    match c {
+        .Text(text) => check_text(text)?
+        .Number(number) => check_finite(number)?
+        .Date(when) => when.check()?
+        .List(items) => for item in items { item.check()? }
+        .Checkbox(_) => {}
+    }
+}
+
+pub fn When.check(w: When) fails { Error } {
+    match w {
+        .Day(day) => check_day(day)?
+        .Time(time) => check_day(time.date)?
+        .Days { start, end } => {
+            check_day(start)?
+            check_day(end)?
+            if end < start { fail .Date }
+        }
+        .Times { start, end } => {
+            check_day(start.date)?
+            check_day(end.date)?
+            if end < start { fail .Date }
+        }
+    }
+}
+
+priv fn check_day(d: std.time.Date) fails { Error } {
+    if d.year < 1 || d.year > 9999 || d.day > std.time.days_in_month(d.year, d.month) { fail .Date }
+}
+
+priv fn check_finite(n: f64) fails { Error } {
+    if !n.is_finite() { fail .Number }
+}

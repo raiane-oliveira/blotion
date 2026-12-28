@@ -1,0 +1,141 @@
+namespace core
+
+@derive(Eq)
+pub struct Database {
+    pub id: DatabaseId
+    /// The page that holds the database.
+    pub page: PageId
+    pub title: str = ""
+    pub icon: Option<Icon> = .None
+}
+
+pub fn Database.check(d: Database) fails { Error } {
+    check_text(d.title)?
+    if d.icon is .Some(icon) { icon.check()? }
+}
+
+/// An option of a `Select`, `MultiSelect` or `Status` property.
+@derive(Eq)
+pub struct Choice { pub id: ChoiceId, pub name: str, pub color: Option<Color> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum NumberFormat { Plain, Thousands, Percent, Real, Dollar, Euro }
+
+/// How full a bar or ring is: `value / total`.
+@derive(Copy, Eq)
+pub struct Gauge { pub total: f64 = 100.0, pub color: Option<Color> = .None, pub show_number: bool = true }
+
+@derive(Copy, Eq)
+pub enum NumberDisplay { Number, Bar { gauge: Gauge }, Ring { gauge: Gauge } }
+
+/// `Min`, `Max` and `Range` also apply to dates.
+@derive(Copy, Eq, Show)
+pub enum Calculation {
+    CountAll
+    CountValues
+    CountUnique
+    CountEmpty
+    CountNotEmpty
+    PercentEmpty
+    PercentNotEmpty
+    Sum
+    Average
+    Median
+    Min
+    Max
+    Range
+    Checked
+    Unchecked
+    PercentChecked
+    PercentUnchecked
+}
+
+@derive(Eq)
+pub enum Action {
+    /// `.None` clears the value.
+    SetValue { property: PropertyId, value: Option<Value> }
+    AddRow { database: DatabaseId }
+    OpenPage { page: PageId }
+    OpenUrl { url: str }
+}
+
+@derive(Eq)
+pub enum PropertyKind {
+    Title
+    Text
+    /// `decimals` rounds what is shown; `.None` shows every digit.
+    Number { format: NumberFormat, decimals: Option<u8>, display: NumberDisplay }
+    Select { choices: Vec<Choice> }
+    MultiSelect { choices: Vec<Choice> }
+    Status { todo: Vec<Choice>, doing: Vec<Choice>, done: Vec<Choice> }
+    Date
+    Checkbox
+    Url
+    Email
+    Phone
+    Files
+    CreatedTime
+    LastEditedTime
+    CreatedBy
+    LastEditedBy
+    /// A number given to each new row, shown after `prefix`.
+    Id { prefix: str }
+    /// `pair` is the property on the other side of a two-way relation.
+    Relation { database: DatabaseId, single: bool, pair: Option<PropertyId> }
+    /// Reads `property` in the rows of `relation`; without a calculation, lists the values.
+    Rollup { relation: PropertyId, property: PropertyId, calculation: Option<Calculation> }
+    Formula { source: str }
+    Person
+    Button { label: str, actions: Vec<Action> }
+    Place
+}
+
+@derive(Eq)
+pub struct Property {
+    pub id: PropertyId
+    pub database: DatabaseId
+    /// Among the properties of the database.
+    pub order: OrderKey
+    pub name: str
+    pub kind: PropertyKind
+}
+
+pub fn Property.check(p: Property) fails { Error } {
+    check_text(p.name)?
+    match p.kind {
+        .Number { display: .Bar(gauge) | .Ring(gauge), .. } => {
+            if !gauge.total.is_finite() || gauge.total <= 0.0 { fail .Number }
+        }
+        .Select(choices) | .MultiSelect(choices) => {
+            let seen: Vec<ChoiceId> = []
+            check_choices(choices, mut seen)?
+        }
+        .Status { todo, doing, done } => {
+            let seen: Vec<ChoiceId> = []
+            check_choices(todo, mut seen)?
+            check_choices(doing, mut seen)?
+            check_choices(done, mut seen)?
+        }
+        .Id(prefix) => check_text(prefix)?
+        .Formula(source) => check_text(source)?
+        .Button { label, actions } => {
+            check_text(label)?
+            for action in actions {
+                match action {
+                    .SetValue { value: .Some(value), .. } => value.check()?
+                    .OpenUrl(url) => check_required(url)?
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_choices(choices: [Choice], mut seen: Vec<ChoiceId>) fails { Error } {
+    for c in choices {
+        check_required(c.name)?
+        if seen.contains(c.id) { fail .Duplicate }
+        seen.push(c.id)
+    }
+}

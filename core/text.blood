@@ -1,0 +1,46 @@
+namespace core
+
+@derive(Eq)
+pub enum Style {
+    Bold
+    Italic
+    Underline
+    Strike
+    Code
+    Link { url: str }
+    Color { color: Color }
+    Background { color: Color }
+    /// Shown with the page's current title; the marked text stands in when the page is gone.
+    Mention { page: PageId }
+}
+
+/// Bytes `start..end` of the text, both at character boundaries.
+@derive(Eq)
+pub struct Mark { pub start: u64, pub end: u64, pub style: Style }
+
+@derive(Eq)
+pub struct RichText { pub text: str = "", pub marks: Vec<Mark> = [] }
+
+pub fn RichText.check(t: RichText) fails { Error } {
+    check_text(t.text)?
+    for i in 0..t.marks.len() {
+        let m = t.marks[i]
+        if m.start >= m.end || m.end > t.text.len() { fail .Mark }
+        if !t.text.is_char_boundary(m.start) || !t.text.is_char_boundary(m.end) { fail .Mark }
+        if m.style is .Link(url) { check_required(url)? }
+        for j in 0..i {
+            let o = t.marks[j]
+            if same_kind(m.style, o.style) && m.start < o.end && o.start < m.end { fail .Mark }
+        }
+    }
+}
+
+priv fn same_kind(a: Style, b: Style) -> bool {
+    match a {
+        .Link(_) => b is .Link(_)
+        .Color(_) => b is .Color(_)
+        .Background(_) => b is .Background(_)
+        .Mention(_) => b is .Mention(_)
+        .Bold | .Italic | .Underline | .Strike | .Code => a == b
+    }
+}

@@ -1,0 +1,55 @@
+namespace core
+
+@derive(Eq)
+pub enum Icon {
+    Emoji { emoji: str }
+    Image { asset: AssetHash }
+    /// One of the icons that come with the app.
+    Native { name: str, color: Color }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Font { Sans, Serif, Mono }
+
+@derive(Copy, Eq, Show)
+pub enum Width { Normal, Full }
+
+@derive(Copy, Eq, Show)
+pub enum Parent {
+    Root
+    Page { page: PageId }
+    /// The page is a row of this database.
+    Database { database: DatabaseId }
+}
+
+@derive(Eq)
+pub struct Page {
+    pub id: PageId
+    pub parent: Parent
+    /// Among the pages with the same parent.
+    pub order: OrderKey
+    pub title: str = ""
+    pub icon: Option<Icon> = .None
+    pub cover: Option<AssetHash> = .None
+    pub font: Font = .Sans
+    pub width: Width = .Normal
+    pub created_at: std.time.Timestamp
+    pub edited_at: std.time.Timestamp
+    pub deleted_at: Option<std.time.Timestamp> = .None
+}
+
+pub fn Page.check(p: Page) fails { Error } {
+    check_text(p.title)?
+    if p.icon is .Some(icon) { icon.check()? }
+}
+
+pub fn Icon.check(i: Icon) fails { Error } {
+    match i {
+        .Emoji(emoji) => {
+            check_required(emoji)?
+            if std.text.grapheme_count(emoji) != 1 { fail .Emoji }
+        }
+        .Native { name, .. } => check_required(name)?
+        .Image(_) => {}
+    }
+}

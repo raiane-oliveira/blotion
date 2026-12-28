@@ -1,0 +1,87 @@
+namespace core
+
+priv fn between(low: str, high: str) -> str fails { Error } {
+    let l: Option<OrderKey> = if low.is_empty() { .None } else { .Some(OrderKey.parse(low)?) }
+    let h: Option<OrderKey> = if high.is_empty() { .None } else { .Some(OrderKey.parse(high)?) }
+    OrderKey.between(l, h)?.to_str()
+}
+
+/// Whether the bytes of `a` come before the bytes of `b`, as `memcmp` and then length decide.
+priv fn bytes_below(a: str, b: str) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+test "a key goes first, last or between two others" {
+    assert between("", "")? == "V"
+    assert between("V", "")? == "V001"
+    assert between("", "V")? == "Uzzz"
+    assert between("V", "W")? == "VV"
+    assert between("V", "V001")? == "V000V"
+    assert between("Vz", "W")? == "VzV"
+    assert between("", "0001")? == "0000V"
+    assert between("zzzz", "")? == "zzzzV"
+    assert between("V0zzz", "")? == "V1"
+}
+
+test "keys out of order leave no room" {
+    assert (try between("V", "V")).err() == .Some(.OrderRange)
+    assert (try between("W", "V")).err() == .Some(.OrderRange)
+}
+
+test "text that isn't a key is refused" {
+    for text in ["", "0", "V0", "V-", "V V", "ç", "V\0"] {
+        assert (try OrderKey.parse(text)).err() == .Some(.OrderKey)
+    }
+    assert OrderKey.parse("0V")?.to_str() == "0V"
+}
+
+test "random insertions keep the order of the bytes" (seed: u64) {
+    let rng = std.rand.Rng { state: seed }
+    let keys: Vec<OrderKey> = []
+    for _ in 0..3000 {
+        let at = rng.below(keys.len() + 1)
+        let low: Option<OrderKey> = if at > 0 { keys.get_cloned(at - 1) } else { .None }
+        let key = OrderKey.between(low, keys.get_cloned(at))?
+        assert OrderKey.parse(key.to_str())? == key
+        keys.insert(at, move key)?
+    }
+    for i in 1..keys.len() {
+        assert keys[i - 1] < keys[i]
+        assert bytes_below(keys[i - 1].to_str(), keys[i].to_str())
+    }
+}
+
+test "appending and prepending keep keys at four digits" {
+    let last = OrderKey.between(.None, .None)?
+    let first = last.clone()
+    for _ in 0..10_000 {
+        let next = OrderKey.between(.Some(last.clone()), .None)?
+        let before = OrderKey.between(.None, .Some(first.clone()))?
+        assert last < next && before < first
+        assert next.to_str().len() <= 4 && before.to_str().len() <= 4
+        last = move next
+        first = move before
+    }
+}
+
+/// The longest key after `count` insertions between two keys, each beside the last one inserted.
+priv fn longest(count: u64, above: u64 -> bool) -> u64 fails { Error } {
+    let low = OrderKey.parse("V")?
+    let high = OrderKey.parse("V001")?
+    for i in 0..count {
+        let key = OrderKey.between(.Some(low.clone()), .Some(high.clone()))?
+        assert low < key && key < high
+        if above(i) { low = move key } else { high = move key }
+    }
+    std.num.max(low.to_str().len(), high.to_str().len())
+}
+
+test "inserting at the same point costs a digit every five insertions at worst" {
+    let below = longest(1000, { _ => false })?
+    let above = longest(1000, { _ => true })?
+    let zigzag = longest(1000, { i => i % 2 == 0 })?
+    assert std.num.max(std.num.max(below, above), zigzag) <= 204
+}

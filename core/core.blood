@@ -3,3 +3,72 @@ namespace core
 pub fn app_name() -> str {
     "Blotion"
 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PageId { pub uuid: std.Uuid }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BlockId { pub uuid: std.Uuid }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DatabaseId { pub uuid: std.Uuid }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PropertyId { pub uuid: std.Uuid }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ChoiceId { pub uuid: std.Uuid }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ViewId { pub uuid: std.Uuid }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Text that is empty where it's required, or that holds a NUL, which SQLite would cut short.
+    Text
+    /// Not finite, or outside what the field accepts.
+    Number
+    /// Not a day of the calendar in the years 1 to 9999, or an interval that ends before it starts.
+    Date
+    /// A mark outside the text, inside a character, empty, or over another of the same kind.
+    Mark
+    Emoji
+    AssetHash
+    OrderKey
+    /// There is no room between the two keys: the first isn't below the second.
+    OrderRange
+    /// The same item twice in a list that holds each item once.
+    Duplicate
+    FilterDepth
+}
+
+@derive(Copy, Eq, Show)
+pub enum Color { Gray, Brown, Orange, Yellow, Green, Teal, Blue, Purple, Pink, Red }
+
+/// The 256-bit hash that names a stored file, as 64 lowercase hex digits.
+@derive(Eq, Ord, Hash, Show)
+pub struct AssetHash { priv hex: str }
+
+pub fn AssetHash.parse(hex: str) -> AssetHash fails { Error } {
+    if hex.len() != 64 || !std.enc.is_lower_hex(hex) { fail .AssetHash }
+    AssetHash { hex: hex.clone() }
+}
+
+pub fn AssetHash.to_str(h: AssetHash) -> str { h.hex.clone() }
+
+priv fn check_text(text: str) fails { Error } {
+    if text.contains("\0") { fail .Text }
+}
+
+priv fn check_required(text: str) fails { Error } {
+    if text.trim().is_empty() { fail .Text }
+    check_text(text)?
+}
+
+priv fn check_unique<T: std.Eq>(items: [T]) fails { Error } {
+    for i in 0..items.len() {
+        for j in 0..i {
+            if items[i] == items[j] { fail .Duplicate }
+        }
+    }
+}

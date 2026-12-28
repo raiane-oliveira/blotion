@@ -1,0 +1,200 @@
+namespace core
+
+priv fn uuid(n: u64) -> std.Uuid { std.Uuid.v7_from(n, 0, 0) }
+priv fn choice(n: u64, name: str) -> Choice { Choice { id: ChoiceId { uuid: uuid(n) }, name: name.clone() } }
+priv fn hash() -> AssetHash fails { Error } { AssetHash.parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")? }
+priv fn day(y: i32, m: u8, d: u8) -> std.time.Date { std.time.Date { year: y, month: std.time.Month(m), day: std.time.Day(d) } }
+priv fn at(date: std.time.Date, hour: u8) -> std.time.DateTime {
+    let time = std.time.TimeOfDay { hour: std.time.Hour(hour), minute: std.time.Minute(0), second: std.time.Second(0), nano: std.time.Nano(0) }
+    std.time.DateTime { date, time }
+}
+
+priv fn marked(text: str, move marks: Vec<Mark>) -> Option<Error> {
+    (try RichText { text: text.clone(), marks: move marks }.check()).err()
+}
+
+priv fn error(move v: Value) -> Option<Error> { (try v.check()).err() }
+
+priv fn property(move kind: PropertyKind) -> Option<Error> fails { Error } {
+    let p = Property {
+        id: PropertyId { uuid: uuid(1) }
+        database: DatabaseId { uuid: uuid(2) }
+        order: OrderKey.between(.None, .None)?
+        name: "Progresso"
+        kind: move kind
+    }
+    (try p.check()).err()
+}
+
+priv fn block(move kind: BlockKind) -> Option<Error> fails { Error } {
+    let b = Block {
+        id: BlockId { uuid: uuid(1) }
+        page: PageId { uuid: uuid(2) }
+        order: OrderKey.between(.None, .None)?
+        kind: move kind
+    }
+    (try b.check()).err()
+}
+
+priv fn view() -> View fails { Error } {
+    View {
+        id: ViewId { uuid: uuid(1) }
+        database: DatabaseId { uuid: uuid(2) }
+        block: BlockId { uuid: uuid(3) }
+        order: OrderKey.between(.None, .None)?
+    }
+}
+
+test "marks cover whole characters and may overlap marks of other kinds" {
+    let page = PageId { uuid: uuid(1) }
+    assert marked("ação", [
+        Mark { start: 0, end: 6, style: .Bold }
+        Mark { start: 1, end: 3, style: .Italic }
+        Mark { start: 0, end: 1, style: .Color(.Red) }
+        Mark { start: 1, end: 6, style: .Color(.Teal) }
+        Mark { start: 0, end: 6, style: .Background(.Gray) }
+        Mark { start: 0, end: 6, style: .Mention(page) }
+        Mark { start: 0, end: 6, style: .Link("https://example.com") }
+    ]) == .None
+    assert marked("ação", [Mark { start: 2, end: 6, style: .Bold }]) == .Some(.Mark)
+    assert marked("ação", [Mark { start: 0, end: 2, style: .Bold }]) == .Some(.Mark)
+    assert marked("ação", [Mark { start: 0, end: 7, style: .Bold }]) == .Some(.Mark)
+    assert marked("ação", [Mark { start: 1, end: 1, style: .Bold }]) == .Some(.Mark)
+    assert marked("ação", [Mark { start: 3, end: 1, style: .Bold }]) == .Some(.Mark)
+    assert marked("ação", [Mark { start: 0, end: 1, style: .Link(" ") }]) == .Some(.Text)
+    assert marked("a\0b", []) == .Some(.Text)
+}
+
+test "marks of the same kind can't overlap" {
+    assert marked("abcd", [
+        Mark { start: 0, end: 3, style: .Color(.Red) }
+        Mark { start: 2, end: 4, style: .Color(.Blue) }
+    ]) == .Some(.Mark)
+    assert marked("abcd", [
+        Mark { start: 0, end: 4, style: .Bold }
+        Mark { start: 1, end: 2, style: .Bold }
+    ]) == .Some(.Mark)
+}
+
+test "asset hashes are 64 lowercase hex digits" {
+    assert hash()?.to_str().len() == 64
+    assert (try AssetHash.parse("../etc")).err() == .Some(.AssetHash)
+    assert (try AssetHash.parse(hash()?.to_str().replace("a", "A"))).err() == .Some(.AssetHash)
+}
+
+test "a page has a title, an icon, a cover and a parent" {
+    let page = Page {
+        id: PageId { uuid: uuid(1) }
+        parent: .Database(DatabaseId { uuid: uuid(2) })
+        order: OrderKey.between(.None, .None)?
+        title: "Programação"
+        icon: .Some(.Emoji("👩‍💻"))
+        cover: .Some(hash()?)
+        font: .Mono
+        width: .Full
+        created_at: std.time.Timestamp { ns: 1 }
+        edited_at: std.time.Timestamp { ns: 2 }
+    }
+    page.check()?
+    page.icon = .Some(.Image(hash()?))
+    page.check()?
+    page.icon = .Some(.Native { name: "code", color: .Purple })
+    page.check()?
+    page.icon = .Some(.Emoji("ab"))
+    assert (try page.check()).err() == .Some(.Emoji)
+    page.icon = .Some(.Native { name: "", color: .Purple })
+    assert (try page.check()).err() == .Some(.Text)
+    page.icon = .None
+    page.title = "a\0"
+    assert (try page.check()).err() == .Some(.Text)
+}
+
+test "blocks refuse invalid attributes" {
+    assert block(.Column(0.375))? == .None
+    for ratio in [0.0f64, -1.0, 0.0 / 0.0, 1.0 / 0.0] { assert block(.Column(ratio))? == .Some(.Number) }
+    assert block(.Callout(.Some(.Emoji(""))))? == .Some(.Text)
+    assert block(.Bookmark { url: "https://example.com", title: "", description: "", favicon: .None })? == .None
+    assert block(.Bookmark { url: "", title: "", description: "", favicon: .None })? == .Some(.Text)
+}
+
+test "dates tell a day, a time and an interval apart" {
+    let d = day(2026, 12, 28)
+    assert When.Day(d) != When.Time(at(d, 0))
+    assert When.Day(d) != When.Days { start: d, end: d }
+    assert error(.Date(.Days { start: d, end: day(2027, 1, 2) })) == .None
+    assert error(.Date(.Times { start: at(d, 9), end: at(d, 10) })) == .None
+    assert error(.Date(.Days { start: d, end: day(2026, 12, 27) })) == .Some(.Date)
+    assert error(.Date(.Times { start: at(d, 9), end: at(d, 8) })) == .Some(.Date)
+    assert error(.Date(.Day(day(2027, 2, 29)))) == .Some(.Date)
+    assert error(.Date(.Time(at(day(0, 1, 1), 0)))) == .Some(.Date)
+}
+
+test "values refuse numbers that aren't finite" {
+    assert error(.Number(-0.5)) == .None
+    for n in [0.0f64 / 0.0, 1.0 / 0.0, -1.0 / 0.0] {
+        assert error(.Number(n)) == .Some(.Number)
+        assert error(.Formula(.List([.Number(n)]))) == .Some(.Number)
+        assert error(.Place { text: "", coordinates: .Some(Coordinates { latitude: 0.0, longitude: n }) }) == .Some(.Number)
+    }
+    assert error(.Place { text: "Recife", coordinates: .Some(Coordinates { latitude: -8.05, longitude: -34.9 }) }) == .None
+    assert error(.Place { text: "", coordinates: .Some(Coordinates { latitude: 91.0, longitude: 0.0 }) }) == .Some(.Number)
+}
+
+test "values refuse empty text and repeated items" {
+    let page = PageId { uuid: uuid(1) }
+    assert error(.Url("")) == .Some(.Text)
+    assert error(.Files([File { asset: hash()?, name: "" }])) == .Some(.Text)
+    assert error(.Relation([page, page])) == .Some(.Duplicate)
+    assert error(.Person(["Ana", "Bia"])) == .None
+    assert error(.Person(["Ana", "Ana"])) == .Some(.Duplicate)
+}
+
+test "properties refuse invalid settings" {
+    let gauge = Gauge {}
+    assert property(.Number { format: .Percent, decimals: .Some(1), display: .Ring(gauge) })? == .None
+    gauge.total = 0.0
+    assert property(.Number { format: .Plain, decimals: .None, display: .Bar(gauge) })? == .Some(.Number)
+    assert property(.Status { todo: [choice(1, "A fazer")], doing: [], done: [choice(2, "Feito")] })? == .None
+    assert property(.Status { todo: [choice(1, "A fazer")], doing: [], done: [choice(1, "Feito")] })? == .Some(.Duplicate)
+    assert property(.Select([choice(1, "")]))? == .Some(.Text)
+    let set = Action.SetValue { property: PropertyId { uuid: uuid(1) }, value: .Some(.Number(1.0 / 0.0)) }
+    assert property(.Button { label: "Zerar", actions: [move set] })? == .Some(.Number)
+}
+
+test "changing the kind of a view keeps its settings" {
+    let property = PropertyId { uuid: uuid(4) }
+    let v = view()?
+    v.filter = .All([.Rule { property, condition: .Is(.Checkbox(true)) }])
+    v.sorts = [Sort { property, descending: true }]
+    v.group = .Some(Grouping { property, groups: [GroupState { key: .Empty, hidden: true }] })
+    v.subgroup = .Some(Grouping { property, by: .Date(.Month) })
+    v.properties = [ViewProperty { property, width: .Some(240) }]
+    v.check()?
+    let before = v.clone()
+    for kind in [ViewKind.Board, ViewKind.List, ViewKind.Gallery] {
+        v.kind = kind
+        assert v != before && v.filter == before.filter && v.sorts == before.sorts
+        assert v.group == before.group && v.subgroup == before.subgroup
+    }
+    v.kind = .Table
+    assert v == before
+}
+
+test "views refuse deep filters and invalid settings" {
+    let property = PropertyId { uuid: uuid(4) }
+    let v = view()?
+    v.filter = .All([.Any([.All([.Rule { property, condition: .NotEmpty }])])])
+    v.check()?
+    v.filter = .All([.Any([.All([.Any([])])])])
+    assert (try v.check()).err() == .Some(.FilterDepth)
+    v.filter = .Rule { property, condition: .Less(.Number(0.0 / 0.0)) }
+    assert (try v.check()).err() == .Some(.Number)
+    v = view()?
+    v.group = .Some(Grouping { property, by: .Number { start: 0.0, size: 0.0 } })
+    assert (try v.check()).err() == .Some(.Number)
+    v.group = .Some(Grouping { property, groups: [GroupState { key: .Empty }, GroupState { key: .Empty }] })
+    assert (try v.check()).err() == .Some(.Duplicate)
+    v = view()?
+    v.properties = [ViewProperty { property }, ViewProperty { property, visible: false }]
+    assert (try v.check()).err() == .Some(.Duplicate)
+}
