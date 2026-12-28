@@ -253,19 +253,3 @@ test "SQLite orders the keys as core does" {
         assert sql.column<str>(sql"SELECT order_key FROM page ORDER BY order_key")? == [key.to_str() for key in keys]
     }
 }
-
-test "search ignores accents and case, takes any text and skips the trash" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
-        add_page(PAGE, "Ação rápida", "Coração e C++")?
-        add_page(OTHER, "Plain notes", "nothing special")?
-        let page = core.PageId { uuid: std.Uuid.parse(PAGE)? }
-        for text in ["acao", "ação", "AÇÃO", "aca", "coracao rapida", "c++", "\"acao\""] {
-            assert search(text)? == [page]
-        }
-        for text in ["", "  ", "acao plain", "acao OR plain", "xyz"] {
-            assert search(text)? == []
-        }
-        let _ = sql"UPDATE page SET deleted_at = 1 WHERE id = $PAGE".exec()?
-        assert search("acao")? == []
-    }
-}

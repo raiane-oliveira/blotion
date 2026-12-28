@@ -1,0 +1,109 @@
+namespace store
+
+@derive(Copy, Eq, Show)
+priv enum Outcome { Read, Corrupt, Broken, Undecoded }
+
+/// What `load` gives after `change`, which is undone.
+priv fn load_after(change: str) -> (Outcome, str) needs { sql.Db } fails { Error, sql.Error, core.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    defer { let _ = try sql.Db.rollback(tx) }
+    provide { sql.InTx(tx) } {
+        assert sql.exec(change, [])? > 0
+        try {
+            load()?
+            (.Read, "")
+        } catch {
+            Error.Corrupt { table, id: _ } => (.Corrupt, table.clone())
+            sql.Error.Decode => (.Undecoded, "")
+            core.Error.NotFound | core.Error.Cycle | core.Error.OrderTaken | core.Error.Emoji | core.Error.Text | core.Error.Mark
+                | core.Error.Number | core.Error.Title | core.Error.Value | core.Error.Date | core.Error.Relation | core.Error.Subpage
+                | core.Error.Duplicate => (.Broken, "")
+            _ => ?
+        }
+    }
+}
+
+test "a damaged record is an error that names its table" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        save(w, create_sample(mut h, mut w)?)?
+        let id = uuid(3).text()
+        let number = uuid(2).text()
+        let damage: Vec<(str, str)> = [
+            ("page", "id = 'x' WHERE id = '$id'"), ("page", "order_key = 'a0' WHERE id = '$id'")
+            ("page", "order_key = '' WHERE id = '$id'"), ("page", "order_key = 'ç' WHERE id = '$id'"), ("page", "font = 'comic' WHERE id = '$id'")
+            ("page", "width = '' WHERE id = '$id'"), ("page", "icon = '' WHERE id = '$id'"), ("page", "icon = '{}' WHERE id = '$id'")
+            ("page", "icon = '\"emoji\"' WHERE id = '$id'"), ("page", "icon = '{\"emoji\":1}' WHERE id = '$id'")
+            ("page", "icon = '{\"emoji\":\"a\"} {}' WHERE id = '$id'"), ("page", "cover = '../etc' WHERE id = '$id'")
+            ("page", "parent_page_id = '1' WHERE id = '${uuid(1).text()}'"), ("page", "database_id = '1' WHERE id = '$id'")
+            // The same id for a reader that ignores case, but another key for the database.
+            ("block", "id = upper(id) WHERE id = '${uuid(10).text()}'")
+            ("block", "id = '' WHERE id = '$id'"), ("block", "page_id = 'x' WHERE id = '$id'"), ("block", "parent_id = 'x' WHERE id = '$id'")
+            ("block", "kind = 'heading_4' WHERE id = '$id'"), ("block", "kind = 'todo' WHERE id = '$id'"), ("block", "order_key = '-' WHERE id = '$id'")
+            ("block", "marks = '{}' WHERE id = '$id'"), ("block", "marks = '[' WHERE id = '$id'")
+            ("block", "marks = '[{\"start\":-1,\"end\":2,\"style\":\"bold\"}]' WHERE id = '$id'")
+            ("block", "marks = '[{\"start\":0,\"end\":2,\"style\":\"loud\"}]' WHERE id = '$id'")
+            ("block", "attributes = '[]' WHERE id = '$id'"), ("block", "attributes = '{\"color\":\"mauve\",\"background\":null}' WHERE id = '$id'")
+            ("database", "id = '1' WHERE id = '${uuid(1).text()}'"), ("database", "page_id = '1'"), ("database", "icon = 'null'")
+            ("property", "kind = 'currency' WHERE id = '$number'"), ("property", "config = '{}' WHERE id = '$number'")
+            ("property", "order_key = '0' WHERE id = '$number'"), ("property", "database_id = '' WHERE id = '$number'")
+            ("property", "config = replace(config, 'null', '256') WHERE id = '$number'")
+            ("property", "config = replace(config, '18446744073709550615', '18446744073709551616') WHERE kind = 'id'")
+            ("property", "config = replace(config, '\"single\":true', '\"single\":1') WHERE kind = 'relation'")
+            ("value", "row_id = 'x' WHERE property_id = '$number'"), ("value", "property_id = 'x' WHERE property_id = '$number'")
+            ("value", "value = '1' WHERE property_id = '$number'"), ("value", "value = '{\"number\":\"1\"}' WHERE property_id = '$number'")
+            ("value", "value = '{\"relation\":[]}' WHERE property_id = '$number'"), ("value", "value = '{\"id\":-1}' WHERE property_id = '$number'")
+            ("relation", "target_id = 'x' WHERE property_id = '${uuid(17).text()}'"), ("relation", "source_id = 'x' WHERE property_id = '${uuid(17).text()}'")
+            ("view", "id = 'x' WHERE kind = 'board'"), ("view", "block_id = 'x' WHERE kind = 'board'"), ("view", "database_id = 'x' WHERE kind = 'board'")
+            ("view", "order_key = '' WHERE kind = 'board'"), ("view", "kind = 'chart' WHERE kind = 'board'"), ("view", "config = '{}' WHERE kind = 'board'")
+            ("view", "config = replace(config, '4294967295', '4294967296') WHERE kind = 'board'")
+        ]
+        for date in [
+            "{\"day\":\"2026-13-01\"}", "{\"day\":\"2026-00-01\"}", "{\"day\":\"2026-02-30\"}", "{\"day\":\"2026-01-00\"}", "{\"day\":\"26-1-1\"}"
+            "{\"time\":\"2026-01-01T24:00:00.000000000\"}", "{\"time\":\"2026-01-01T00:60:00.000000000\"}", "{\"time\":\"2026-01-01T00:00:60.000000000\"}"
+            "{\"time\":\"2026-01-01T00:00:00\"}", "{\"time\":\"2026-13-01T00:00:00.000000000\"}", "{\"time\":\"çç26-01-01T00:00:00.0000000\"}"
+        ] {
+            damage.push(("value", "value = '{\"date\":$date}' WHERE property_id = '${uuid(6).text()}'"))
+        }
+        // Deep enough to exhaust the stack of a reader with no limit.
+        let deep = std.text.join(["{\"list\":[" for _ in 0..5000], "")
+        damage.push(("value", "value = '{\"formula\":$deep' WHERE property_id = '$number'"))
+
+        for (table, change) in damage {
+            let (outcome, named) = load_after("UPDATE \"$table\" SET $change")?
+            assert outcome == .Corrupt && named == table
+        }
+        assert load_after("UPDATE page SET title = CAST(x'ff' AS TEXT)")?.0 == .Undecoded
+        assert load()? == w
+    }
+}
+
+test "records that break a rule of core are an error too" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        save(w, create_sample(mut h, mut w)?)?
+        let (absent, number) = (uuid(77).text(), uuid(2).text())
+        for change in [
+            "UPDATE page SET parent_page_id = '$absent' WHERE id = '${uuid(1).text()}'"
+            "UPDATE page SET parent_page_id = '${uuid(2).text()}' WHERE id = '${uuid(1).text()}'"
+            "UPDATE page SET order_key = 'V' WHERE database_id IS NOT NULL"
+            "UPDATE page SET icon = '{\"emoji\":\"ab\"}'"
+            "UPDATE page SET title = 'a' || char(0)"
+            "UPDATE block SET parent_id = id WHERE kind = 'toggle'"
+            "UPDATE block SET marks = '[{\"start\":0,\"end\":99,\"style\":\"bold\"}]'"
+            "UPDATE block SET attributes = replace(attributes, '0.375', '-1') WHERE kind = 'column'"
+            "DELETE FROM database"
+            "DELETE FROM property WHERE kind = 'title'"
+            "UPDATE value SET value = '{\"number\":1e999}' WHERE property_id = '$number'"
+            "UPDATE value SET value = '{\"checkbox\":true}' WHERE property_id = '$number'"
+            "UPDATE value SET value = '{\"date\":{\"day\":\"0000-01-01\"}}' WHERE property_id = '${uuid(6).text()}'"
+            "UPDATE value SET value = '{\"id\":1}' WHERE property_id = '${uuid(16).text()}'"
+            "DELETE FROM relation WHERE property_id = '${uuid(18).text()}'"
+            "UPDATE \"view\" SET order_key = 'V'"
+        ] {
+            let (outcome, named) = load_after(change)?
+            // A number out of range is refused while it's read.
+            assert outcome == .Broken || outcome == .Corrupt && named == "value"
+        }
+    }
+}

@@ -1,0 +1,160 @@
+namespace store
+
+/// What every part of the sample looks like in the database. Users' files have this form: a change
+/// here needs a migration that rewrites them.
+priv const FORMAT: str = """
+    icon {"emoji":"👩‍💻"}
+    icon {"native":{"name":"code","color":"purple"}}
+    icon {"image":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+    value {"id":18446744073709550614}
+    value {"id":18446744073709550613}
+    value {"id":18446744073709550612}
+    marks [{"start":0,"end":6,"style":"bold"},{"start":0,"end":6,"style":"italic"},{"start":0,"end":6,"style":"underline"},{"start":0,"end":6,"style":"strike"},{"start":0,"end":6,"style":"code"},{"start":0,"end":6,"style":{"link":"https://example.com/?q=\\"a\\""}},{"start":0,"end":6,"style":{"color":"orange"}},{"start":0,"end":6,"style":{"background":"gray"}},{"start":0,"end":6,"style":{"mention":"00000000-0001-7000-8000-000000000000"}}]
+    block paragraph {"color":"gray","background":"red"}
+    block heading_1 {"color":"brown","background":"pink"}
+    block heading_2 {"color":"orange","background":"purple"}
+    block heading_3 {"color":"yellow","background":"blue"}
+    block bulleted {"color":"green","background":"teal"}
+    block numbered {"color":"teal","background":"green"}
+    block todo {"color":"blue","background":"yellow","checked":true}
+    block toggle {"color":"purple","background":"orange"}
+    block quote {"color":"pink","background":"brown"}
+    block divider {"color":"red","background":"gray"}
+    block callout {"color":null,"background":null,"icon":{"native":{"name":"bulb","color":"yellow"}}}
+    block callout {"color":null,"background":null,"icon":null}
+    block code {"color":null,"background":null,"language":"blood"}
+    block image {"color":null,"background":null,"asset":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+    block bookmark {"color":null,"background":null,"url":"https://example.com","title":"Exemplo","description":"Um site","favicon":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+    block bookmark {"color":null,"background":null,"url":"https://example.org","title":"","description":"","favicon":null}
+    block page_link {"color":null,"background":null,"page":"00000000-0063-7000-8000-000000000000"}
+    block subpage {"color":null,"background":null,"page":"00000000-0001-7000-8000-000000000000"}
+    block database {"color":null,"background":null,"database":"00000000-0000-7000-8000-000000000000","full_page":true}
+    block columns {"color":null,"background":null}
+    block column {"color":null,"background":null,"ratio":0.375}
+    block column {"color":null,"background":null,"ratio":0.625}
+    property title {}
+    property text {}
+    property number {"format":"plain","decimals":null,"display":"number"}
+    property select {"choices":[{"id":"00000000-0000-7000-8000-000000000000","name":"Back-end","color":"blue"},{"id":"00000000-0001-7000-8000-000000000000","name":"DevOps","color":null}]}
+    property multi_select {"choices":[{"id":"00000000-0002-7000-8000-000000000000","name":"livro","color":null},{"id":"00000000-0003-7000-8000-000000000000","name":"curso","color":null}]}
+    property status {"todo":[{"id":"00000000-0004-7000-8000-000000000000","name":"A fazer","color":null}],"doing":[{"id":"00000000-0005-7000-8000-000000000000","name":"Fazendo","color":null}],"done":[{"id":"00000000-0006-7000-8000-000000000000","name":"Feito","color":null}]}
+    property date {}
+    property checkbox {}
+    property url {}
+    property email {}
+    property phone {}
+    property files {}
+    property created_time {}
+    property last_edited_time {}
+    property created_by {}
+    property last_edited_by {}
+    property id {"prefix":"N-","next":18446744073709550615}
+    property relation {"database":"00000000-0000-7000-8000-000000000000","single":true,"pair":null}
+    property relation {"database":"00000000-0000-7000-8000-000000000000","single":false,"pair":"00000000-0013-7000-8000-000000000000"}
+    property relation {"database":"00000000-0000-7000-8000-000000000000","single":false,"pair":"00000000-0012-7000-8000-000000000000"}
+    property rollup {"relation":"00000000-0012-7000-8000-000000000000","property":"00000000-0002-7000-8000-000000000000","calculation":"average"}
+    property rollup {"relation":"00000000-0012-7000-8000-000000000000","property":"00000000-0002-7000-8000-000000000000","calculation":null}
+    property formula {"source":"prop(\\"Total\\") / 2"}
+    property person {}
+    property button {"label":"Zerar","actions":[{"set_value":{"property":"00000000-0002-7000-8000-000000000000","value":null}},{"set_value":{"property":"00000000-0002-7000-8000-000000000000","value":{"number":0.0}}},{"add_row":"00000000-0001-7000-8000-000000000000"},{"open_page":"00000000-0003-7000-8000-000000000000"},{"open_url":"https://example.com"}]}
+    property place {}
+    property number {"format":"real","decimals":2,"display":{"bar":{"total":0.1,"color":"pink","show_number":false}}}
+    property number {"format":"percent","decimals":0,"display":{"ring":{"total":100.0,"color":null,"show_number":true}}}
+    property title {}
+    value {"text":{"text":"Olá","marks":[{"start":0,"end":4,"style":"bold"}]}}
+    value {"number":0.1}
+    value {"select":"00000000-0001-7000-8000-000000000000"}
+    value {"multi_select":["00000000-0003-7000-8000-000000000000","00000000-0002-7000-8000-000000000000"]}
+    value {"status":"00000000-0005-7000-8000-000000000000"}
+    value {"date":{"times":{"start":"2026-12-28T09:05:07.000000000","end":"2026-12-28T09:05:07.000000120"}}}
+    value {"checkbox":false}
+    value {"url":"https://example.com/site"}
+    value {"email":"ana@example.com"}
+    value {"phone":"+55 81 5555-0100"}
+    value {"files":[{"asset":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"apostila.pdf"}]}
+    value {"person":["Ana","Bia"]}
+    value {"place":{"text":"Recife","coordinates":{"latitude":-8.05,"longitude":-34.9}}}
+    view {"filter":{"all":[]},"sorts":[],"group":null,"subgroup":null,"colors":[],"properties":[],"parent_item":null,"wrap":false,"page_icon":true,"row_limit":null,"open_in":"side","frozen":0,"vertical_lines":true,"card_size":"medium","preview":"none","image_fit":"cover","color_columns":false}
+    view {"filter":{"all":[{"any":[{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":"empty"}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":"not_empty"}},{"rule":{"property":"00000000-0003-7000-8000-000000000000","condition":{"is_not":{"select":"00000000-0000-7000-8000-000000000000"}}}},{"rule":{"property":"00000000-0004-7000-8000-000000000000","condition":{"contains":{"multi_select":["00000000-0002-7000-8000-000000000000"]}}}},{"rule":{"property":"00000000-0012-7000-8000-000000000000","condition":{"not_contains":{"relation":["00000000-0003-7000-8000-000000000000"]}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"starts_with":"a"}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"ends_with":"z"}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"less":{"number":1.0}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"at_most":{"number":2.0}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"greater":{"number":3.0}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"at_least":{"number":4.0}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"within":{"past":{"period":"day","count":4294967295}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"within":{"this":{"period":"week"}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"within":{"next":{"period":"month","count":2}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"within":{"this":{"period":"year"}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"title":"Livro"}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"created_time":-9223372036854775808}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"last_edited_time":9223372036854775807}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"created_by":"Ana"}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"last_edited_by":"Bia"}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"id":18446744073709551615}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"rollup":{"list":[{"text":"a"},{"number":-0.5},{"checkbox":true},{"list":[]}]}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"formula":{"date":{"day":"2026-02-28"}}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"date":{"day":"2026-01-02"}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"date":{"time":"2026-12-28T09:05:07.999999999"}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"date":{"days":{"start":"2026-01-02","end":"2026-12-31"}}}}}},{"rule":{"property":"00000000-0002-7000-8000-000000000000","condition":{"is":{"place":{"text":"Olinda","coordinates":null}}}}}]},{"all":[]}]},"sorts":[{"property":"00000000-0002-7000-8000-000000000000","descending":true},{"property":"00000000-0000-7000-8000-000000000000","descending":false}],"group":{"property":"00000000-0003-7000-8000-000000000000","by":"value","order":"descending","hide_empty":true,"groups":[{"key":"empty","hidden":true,"collapsed":false},{"key":{"choice":"00000000-0001-7000-8000-000000000000"},"hidden":false,"collapsed":true},{"key":{"checkbox":true},"hidden":false,"collapsed":false},{"key":{"text":"A"},"hidden":false,"collapsed":false},{"key":{"date":"2026-03-01"},"hidden":false,"collapsed":false},{"key":{"number":2.5},"hidden":false,"collapsed":false}]},"subgroup":{"property":"00000000-0012-7000-8000-000000000000","by":{"number":{"start":-1.0,"size":0.5}},"order":"manual","hide_empty":false,"groups":[{"key":{"page":"00000000-0005-7000-8000-000000000000"},"hidden":false,"collapsed":false}]},"colors":[{"filter":{"all":[]},"target":"row","color":"green"},{"filter":{"any":[]},"target":{"cell":"00000000-0002-7000-8000-000000000000"},"color":"red"}],"properties":[{"property":"00000000-0000-7000-8000-000000000000","visible":true,"width":null,"calculation":null},{"property":"00000000-0001-7000-8000-000000000000","visible":false,"width":240,"calculation":"count_all"},{"property":"00000000-0002-7000-8000-000000000000","visible":false,"width":240,"calculation":"count_values"},{"property":"00000000-0003-7000-8000-000000000000","visible":false,"width":240,"calculation":"count_unique"},{"property":"00000000-0004-7000-8000-000000000000","visible":false,"width":240,"calculation":"count_empty"},{"property":"00000000-0005-7000-8000-000000000000","visible":false,"width":240,"calculation":"count_not_empty"},{"property":"00000000-0006-7000-8000-000000000000","visible":false,"width":240,"calculation":"percent_empty"},{"property":"00000000-0007-7000-8000-000000000000","visible":false,"width":240,"calculation":"percent_not_empty"},{"property":"00000000-0008-7000-8000-000000000000","visible":false,"width":240,"calculation":"sum"},{"property":"00000000-0009-7000-8000-000000000000","visible":false,"width":240,"calculation":"average"},{"property":"00000000-000a-7000-8000-000000000000","visible":false,"width":240,"calculation":"median"},{"property":"00000000-000b-7000-8000-000000000000","visible":false,"width":240,"calculation":"min"},{"property":"00000000-000c-7000-8000-000000000000","visible":false,"width":240,"calculation":"max"},{"property":"00000000-000d-7000-8000-000000000000","visible":false,"width":240,"calculation":"range"},{"property":"00000000-000e-7000-8000-000000000000","visible":false,"width":240,"calculation":"checked"},{"property":"00000000-000f-7000-8000-000000000000","visible":false,"width":240,"calculation":"unchecked"},{"property":"00000000-0010-7000-8000-000000000000","visible":false,"width":240,"calculation":"percent_checked"},{"property":"00000000-0011-7000-8000-000000000000","visible":false,"width":240,"calculation":"percent_unchecked"}],"parent_item":"00000000-0011-7000-8000-000000000000","wrap":true,"page_icon":false,"row_limit":50,"open_in":"center","frozen":2,"vertical_lines":false,"card_size":"large","preview":{"files":"00000000-000b-7000-8000-000000000000"},"image_fit":"contain","color_columns":true}
+    view {"filter":{"all":[]},"sorts":[],"group":{"property":"00000000-0001-7000-8000-000000000000","by":"initial","order":"ascending","hide_empty":false,"groups":[]},"subgroup":{"property":"00000000-0006-7000-8000-000000000000","by":{"date":"month"},"order":"manual","hide_empty":false,"groups":[]},"colors":[],"properties":[],"parent_item":null,"wrap":false,"page_icon":true,"row_limit":null,"open_in":"full","frozen":0,"vertical_lines":true,"card_size":"small","preview":"cover","image_fit":"cover","color_columns":false}
+    view {"filter":{"all":[]},"sorts":[],"group":null,"subgroup":null,"colors":[],"properties":[],"parent_item":null,"wrap":false,"page_icon":true,"row_limit":null,"open_in":"side","frozen":0,"vertical_lines":true,"card_size":"medium","preview":"content","image_fit":"cover","color_columns":false}
+    """
+
+/// The JSON of `records`, after the name of what it's for and, for blocks and properties, the kind.
+priv fn described(records: [core.Record]) -> Vec<(str, str)> {
+    let lines: Vec<(str, str)> = []
+    for r in records {
+        match r {
+            .Page(p) => if p.icon is .Some(icon) { lines.push(("icon", icon_json(icon).encode())) }
+            .Block(b) => {
+                let (kind, attributes) = block_json(b)
+                if !b.text.marks.is_empty() { lines.push(("marks", marks_json(b.text.marks).encode())) }
+                lines.push(("block $kind", attributes.encode()))
+            }
+            .Property(p) => {
+                let (kind, config) = property_json(p.kind)
+                lines.push(("property $kind", config.encode()))
+            }
+            // Relations have their own table.
+            .Value { value, .. } => if !(value is .Relation(_)) { lines.push(("value", value_json(value).encode())) }
+            .View(v) => lines.push(("view", view_json(v).encode()))
+            .Database(_) => {}
+        }
+    }
+    lines
+}
+
+/// Reads the JSON of a line from `described`, and checks what it says as `SetRecords` does.
+priv fn read_described(name: str, json: str) fails { std.json.Bad, core.Error } {
+    let c = open_json(json)?
+    let place = order(0)?
+    match name.split(" ")[0] {
+        "icon" => read_icon(c)?.check()?
+        "marks" => core.RichText { text: "123456", marks: read_marks(c)? }.check()?
+        "value" => read_value(c)?.check()?
+        "block" => core.Block {
+            id: block_id(0), page: page_id(0), order: move place, kind: read_block_kind(name["block ".len()..name.len()], c)?
+        }.check()?
+        "property" => core.Property {
+            id: property_id(0), database: database_id(0), order: move place, name: ""
+            kind: read_property_kind(name["property ".len()..name.len()], c)?
+        }.check()?
+        _ => {
+            let view = core.View { id: view_id(0), database: database_id(0), block: block_id(0), order: move place }
+            read_view_config(mut view, c)?
+            view.check()?
+        }
+    }
+}
+
+test "the JSON in the database keeps its form" {
+    let lines = ["$name $json" for (name, json) in described(sample_records()?)]
+    let expected = FORMAT.trim().split("\n")
+    assert lines.len() == expected.len()
+    for i in 0..lines.len() { assert lines[i] == expected[i] }
+}
+
+test "numbers and times are read back exactly" {
+    for number in [0.1f64, 1.0 / 3.0, -0.0, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, 9007199254740993.0, 1e21, 123456.789] {
+        let read = read_value(open_json(value_json(.Number(number)).encode())?)?
+        assert read is .Number(n) && n.to_bits() == number.to_bits()
+    }
+    for nano in [0u32, 1, 100_000_000, 999_999_999] {
+        let value = core.Value.Date(.Time(moment(nano)))
+        assert read_value(open_json(value_json(value).encode())?)? == value
+    }
+}
+
+test "damaged JSON is an error or another valid value, and never stops the program" {
+    let refused: u64 = 0
+    for (name, json) in described(sample_records()?) {
+        read_described(name, json)?
+        for i in 0..json.len() {
+            if !json.is_char_boundary(i) || !json.is_char_boundary(i + 1) { continue }
+            let put = ["", "9", "-", "\"", "}", "e", "0"][i % 7]
+            let read: Option<()> = try read_described(name, "${json[0..i]}$put${json[i + 1..json.len()]}")
+            if read.is_none() { refused += 1 }
+        }
+    }
+    assert refused > 0
+}

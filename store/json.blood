@@ -1,0 +1,461 @@
+namespace store
+
+// The JSON kept in the columns of the database. What a column holds has to stay readable by later
+// versions, so every name is written out here instead of coming from the types of `core`.
+//
+// A choice between variants is `"name"`, or `{"name": content}` when the variant has content. Every
+// field is always present, with `null` when it's empty. Ids are UUIDs, dates are `2026-12-28`, times
+// of day are `2026-12-28T09:30:00.000000000`, and instants are nanoseconds since 1970.
+
+priv fn font_name(font: core.Font) -> str { match font { .Sans => "sans", .Serif => "serif", .Mono => "mono" } }
+priv fn width_name(width: core.Width) -> str { match width { .Normal => "normal", .Full => "full" } }
+priv fn view_kind_name(kind: core.ViewKind) -> str {
+    match kind { .Table => "table", .Board => "board", .List => "list", .Gallery => "gallery" }
+}
+priv fn period_name(period: core.Period) -> str {
+    match period { .Day => "day", .Week => "week", .Month => "month", .Year => "year" }
+}
+priv fn group_order_name(order: core.GroupOrder) -> str {
+    match order { .Manual => "manual", .Ascending => "ascending", .Descending => "descending" }
+}
+priv fn card_size_name(size: core.CardSize) -> str { match size { .Small => "small", .Medium => "medium", .Large => "large" } }
+priv fn image_fit_name(fit: core.ImageFit) -> str { match fit { .Cover => "cover", .Contain => "contain" } }
+priv fn open_in_name(open_in: core.OpenIn) -> str { match open_in { .Side => "side", .Center => "center", .Full => "full" } }
+priv fn number_format_name(format: core.NumberFormat) -> str {
+    match format {
+        .Plain => "plain"
+        .Thousands => "thousands"
+        .Percent => "percent"
+        .Real => "real"
+        .Dollar => "dollar"
+        .Euro => "euro"
+    }
+}
+priv fn color_name(color: core.Color) -> str {
+    match color {
+        .Gray => "gray"
+        .Brown => "brown"
+        .Orange => "orange"
+        .Yellow => "yellow"
+        .Green => "green"
+        .Teal => "teal"
+        .Blue => "blue"
+        .Purple => "purple"
+        .Pink => "pink"
+        .Red => "red"
+    }
+}
+priv fn calculation_name(calculation: core.Calculation) -> str {
+    match calculation {
+        .CountAll => "count_all"
+        .CountValues => "count_values"
+        .CountUnique => "count_unique"
+        .CountEmpty => "count_empty"
+        .CountNotEmpty => "count_not_empty"
+        .PercentEmpty => "percent_empty"
+        .PercentNotEmpty => "percent_not_empty"
+        .Sum => "sum"
+        .Average => "average"
+        .Median => "median"
+        .Min => "min"
+        .Max => "max"
+        .Range => "range"
+        .Checked => "checked"
+        .Unchecked => "unchecked"
+        .PercentChecked => "percent_checked"
+        .PercentUnchecked => "percent_unchecked"
+    }
+}
+
+priv const FONTS: [core.Font; 3] = [.Sans, .Serif, .Mono]
+priv const WIDTHS: [core.Width; 2] = [.Normal, .Full]
+priv const VIEW_KINDS: [core.ViewKind; 4] = [.Table, .Board, .List, .Gallery]
+priv const PERIODS: [core.Period; 4] = [.Day, .Week, .Month, .Year]
+priv const GROUP_ORDERS: [core.GroupOrder; 3] = [.Manual, .Ascending, .Descending]
+priv const CARD_SIZES: [core.CardSize; 3] = [.Small, .Medium, .Large]
+priv const IMAGE_FITS: [core.ImageFit; 2] = [.Cover, .Contain]
+priv const OPEN_INS: [core.OpenIn; 3] = [.Side, .Center, .Full]
+priv const NUMBER_FORMATS: [core.NumberFormat; 6] = [.Plain, .Thousands, .Percent, .Real, .Dollar, .Euro]
+priv const COLORS: [core.Color; 10] = [.Gray, .Brown, .Orange, .Yellow, .Green, .Teal, .Blue, .Purple, .Pink, .Red]
+priv const CALCULATIONS: [core.Calculation; 17] = [
+    .CountAll, .CountValues, .CountUnique, .CountEmpty, .CountNotEmpty, .PercentEmpty, .PercentNotEmpty, .Sum, .Average,
+    .Median, .Min, .Max, .Range, .Checked, .Unchecked, .PercentChecked, .PercentUnchecked,
+]
+
+/// The variant among `all` that is written as `text`.
+priv fn named<T: std.Copy>(text: str, all: [T], name: |T| -> str) -> Option<T> {
+    for item in all { if name(item) == text { return .Some(item) } }
+    .None
+}
+
+priv fn json_object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in move fields {
+        o.keys.push(move key)
+        o.values.push(move value)
+    }
+    o.finish()
+}
+
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value { .List(move items.items) }
+priv fn json_text(text: str) -> std.json.Value { .Str(text.clone()) }
+priv fn json_id(id: std.Uuid) -> std.json.Value { .Str(id.text()) }
+priv fn json_u64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn json_f64(n: f64) -> std.json.Value { std.json.Value.from_f64(n) }
+
+/// A variant with content.
+priv fn json_variant(name: str, move content: std.json.Value) -> std.json.Value { json_object([(name.clone(), move content)]) }
+
+priv fn json_option<T>(value: Option<T>, encode: |T| -> std.json.Value) -> std.json.Value {
+    match value { .Some(v) => encode(v), .None => .Null }
+}
+
+priv fn json_color(color: Option<core.Color>) -> std.json.Value { json_option(color) { c => json_text(color_name(c)) } }
+
+priv fn icon_json(icon: core.Icon) -> std.json.Value {
+    match icon {
+        .Emoji(emoji) => json_variant("emoji", json_text(emoji))
+        .Image(asset) => json_variant("image", json_text(asset.to_str()))
+        .Native { name, color } =>
+            json_variant("native", json_object([("name", json_text(name)), ("color", json_text(color_name(color)))]))
+    }
+}
+
+priv fn marks_json(marks: [core.Mark]) -> std.json.Value {
+    json_list([json_object([
+        ("start", json_u64(m.start))
+        ("end", json_u64(m.end))
+        ("style", match m.style {
+            .Bold => json_text("bold")
+            .Italic => json_text("italic")
+            .Underline => json_text("underline")
+            .Strike => json_text("strike")
+            .Code => json_text("code")
+            .Link(url) => json_variant("link", json_text(url))
+            .Color(color) => json_variant("color", json_text(color_name(color)))
+            .Background(color) => json_variant("background", json_text(color_name(color)))
+            .Mention(page) => json_variant("mention", json_id(page.uuid))
+        })
+    ]) for m in marks])
+}
+
+/// The columns `kind` and `attributes` of a block.
+priv fn block_json(block: core.Block) -> (str, std.json.Value) {
+    let fields: Vec<(str, std.json.Value)> = [("color", json_color(block.color)), ("background", json_color(block.background))]
+    let kind = match block.kind {
+        .Paragraph => "paragraph"
+        .Heading1 => "heading_1"
+        .Heading2 => "heading_2"
+        .Heading3 => "heading_3"
+        .Bulleted => "bulleted"
+        .Numbered => "numbered"
+        .Todo(checked) => {
+            fields.push(("checked", .Bool(checked)))
+            "todo"
+        }
+        .Toggle => "toggle"
+        .Quote => "quote"
+        .Callout(icon) => {
+            fields.push(("icon", json_option(icon) { i => icon_json(i) }))
+            "callout"
+        }
+        .Code(language) => {
+            fields.push(("language", json_text(language)))
+            "code"
+        }
+        .Divider => "divider"
+        .Columns => "columns"
+        .Column(ratio) => {
+            fields.push(("ratio", json_f64(ratio)))
+            "column"
+        }
+        .Image(asset) => {
+            fields.push(("asset", json_text(asset.to_str())))
+            "image"
+        }
+        .Bookmark { url, title, description, favicon } => {
+            fields.push(("url", json_text(url)))
+            fields.push(("title", json_text(title)))
+            fields.push(("description", json_text(description)))
+            fields.push(("favicon", json_option(favicon) { f => json_text(f.to_str()) }))
+            "bookmark"
+        }
+        .PageLink(page) => {
+            fields.push(("page", json_id(page.uuid)))
+            "page_link"
+        }
+        .Subpage(page) => {
+            fields.push(("page", json_id(page.uuid)))
+            "subpage"
+        }
+        .Database { database, full_page } => {
+            fields.push(("database", json_id(database.uuid)))
+            fields.push(("full_page", .Bool(full_page)))
+            "database"
+        }
+    }
+    (kind, json_object(move fields))
+}
+
+priv fn json_choices(choices: [core.Choice]) -> std.json.Value {
+    json_list([
+        json_object([("id", json_id(c.id.uuid)), ("name", json_text(c.name)), ("color", json_color(c.color))])
+        for c in choices
+    ])
+}
+
+/// The columns `kind` and `config` of a property.
+priv fn property_json(kind: core.PropertyKind) -> (str, std.json.Value) {
+    let fields: Vec<(str, std.json.Value)> = []
+    let name = match kind {
+        .Title => "title"
+        .Text => "text"
+        .Number { format, decimals, display } => {
+            fields.push(("format", json_text(number_format_name(format))))
+            fields.push(("decimals", json_option(decimals) { d => json_u64(d.to_u64()) }))
+            fields.push(("display", match display {
+                .Number => json_text("number")
+                .Bar(gauge) => json_variant("bar", gauge_json(gauge))
+                .Ring(gauge) => json_variant("ring", gauge_json(gauge))
+            }))
+            "number"
+        }
+        .Select(choices) => {
+            fields.push(("choices", json_choices(choices)))
+            "select"
+        }
+        .MultiSelect(choices) => {
+            fields.push(("choices", json_choices(choices)))
+            "multi_select"
+        }
+        .Status { todo, doing, done } => {
+            fields.push(("todo", json_choices(todo)))
+            fields.push(("doing", json_choices(doing)))
+            fields.push(("done", json_choices(done)))
+            "status"
+        }
+        .Date => "date"
+        .Checkbox => "checkbox"
+        .Url => "url"
+        .Email => "email"
+        .Phone => "phone"
+        .Files => "files"
+        .CreatedTime => "created_time"
+        .LastEditedTime => "last_edited_time"
+        .CreatedBy => "created_by"
+        .LastEditedBy => "last_edited_by"
+        .Id { prefix, next } => {
+            fields.push(("prefix", json_text(prefix)))
+            fields.push(("next", json_u64(next)))
+            "id"
+        }
+        .Relation { database, single, pair } => {
+            fields.push(("database", json_id(database.uuid)))
+            fields.push(("single", .Bool(single)))
+            fields.push(("pair", json_option(pair) { p => json_id(p.uuid) }))
+            "relation"
+        }
+        .Rollup { relation, property, calculation } => {
+            fields.push(("relation", json_id(relation.uuid)))
+            fields.push(("property", json_id(property.uuid)))
+            fields.push(("calculation", json_option(calculation) { c => json_text(calculation_name(c)) }))
+            "rollup"
+        }
+        .Formula(source) => {
+            fields.push(("source", json_text(source)))
+            "formula"
+        }
+        .Person => "person"
+        .Button { label, actions } => {
+            fields.push(("label", json_text(label)))
+            fields.push(("actions", json_list([match action {
+                .SetValue { property, value } => json_variant("set_value", json_object([
+                    ("property", json_id(property.uuid))
+                    ("value", json_option(value) { v => value_json(v) })
+                ]))
+                .AddRow(database) => json_variant("add_row", json_id(database.uuid))
+                .OpenPage(page) => json_variant("open_page", json_id(page.uuid))
+                .OpenUrl(url) => json_variant("open_url", json_text(url))
+            } for action in actions])))
+            "button"
+        }
+        .Place => "place"
+    }
+    (name, json_object(move fields))
+}
+
+priv fn gauge_json(gauge: core.Gauge) -> std.json.Value {
+    json_object([
+        ("total", json_f64(gauge.total))
+        ("color", json_color(gauge.color))
+        ("show_number", .Bool(gauge.show_number))
+    ])
+}
+
+/// The column `value` of a value. The same form is inside filters and buttons.
+priv fn value_json(value: core.Value) -> std.json.Value {
+    match value {
+        .Title(title) => json_variant("title", json_text(title))
+        .Text(text) => json_variant("text", json_object([("text", json_text(text.text)), ("marks", marks_json(text.marks))]))
+        .Number(number) => json_variant("number", json_f64(number))
+        .Select(choice) => json_variant("select", json_id(choice.uuid))
+        .MultiSelect(choices) => json_variant("multi_select", json_list([json_id(c.uuid) for c in choices]))
+        .Status(choice) => json_variant("status", json_id(choice.uuid))
+        .Date(when) => json_variant("date", when_json(when))
+        .Checkbox(checked) => json_variant("checkbox", .Bool(checked))
+        .Url(url) => json_variant("url", json_text(url))
+        .Email(email) => json_variant("email", json_text(email))
+        .Phone(phone) => json_variant("phone", json_text(phone))
+        .Files(files) => json_variant("files", json_list([
+            json_object([("asset", json_text(f.asset.to_str())), ("name", json_text(f.name))]) for f in files
+        ]))
+        .CreatedTime(at) => json_variant("created_time", std.json.Value.from_i64(at.ns))
+        .LastEditedTime(at) => json_variant("last_edited_time", std.json.Value.from_i64(at.ns))
+        .CreatedBy(name) => json_variant("created_by", json_text(name))
+        .LastEditedBy(name) => json_variant("last_edited_by", json_text(name))
+        .Id(number) => json_variant("id", json_u64(number))
+        .Relation(pages) => json_variant("relation", json_list([json_id(p.uuid) for p in pages]))
+        .Rollup(result) => json_variant("rollup", computed_json(result))
+        .Formula(result) => json_variant("formula", computed_json(result))
+        .Person(names) => json_variant("person", json_list([json_text(n) for n in names]))
+        .Place { text, coordinates } => json_variant("place", json_object([
+            ("text", json_text(text))
+            ("coordinates", json_option(coordinates) { c =>
+                json_object([("latitude", json_f64(c.latitude)), ("longitude", json_f64(c.longitude))])
+            })
+        ]))
+    }
+}
+
+priv fn computed_json(computed: core.Computed) -> std.json.Value {
+    match computed {
+        .Text(text) => json_variant("text", json_text(text))
+        .Number(number) => json_variant("number", json_f64(number))
+        .Checkbox(checked) => json_variant("checkbox", .Bool(checked))
+        .Date(when) => json_variant("date", when_json(when))
+        .List(items) => json_variant("list", json_list([computed_json(i) for i in items]))
+    }
+}
+
+priv fn when_json(when: core.When) -> std.json.Value {
+    match when {
+        .Day(day) => json_variant("day", json_date(day))
+        .Time(time) => json_variant("time", json_time(time))
+        .Days { start, end } => json_variant("days", json_object([("start", json_date(start)), ("end", json_date(end))]))
+        .Times { start, end } => json_variant("times", json_object([("start", json_time(start)), ("end", json_time(end))]))
+    }
+}
+
+priv fn json_date(date: std.time.Date) -> std.json.Value { .Str(std.time.format_date(date)) }
+
+priv fn json_time(time: std.time.DateTime) -> std.json.Value {
+    let nanos: u32 = time.time.nano
+    let nano = "$nanos"
+    let zeros = "000000000"[nano.len()..9]
+    .Str("${std.time.format_date(time.date)}T${std.time.format_time(time.time)}.$zeros$nano")
+}
+
+/// The column `config` of a view.
+priv fn view_json(view: core.View) -> std.json.Value {
+    json_object([
+        ("filter", filter_json(view.filter))
+        ("sorts", json_list([
+            json_object([("property", json_id(s.property.uuid)), ("descending", .Bool(s.descending))]) for s in view.sorts
+        ]))
+        ("group", json_option(view.group) { g => grouping_json(g) })
+        ("subgroup", json_option(view.subgroup) { g => grouping_json(g) })
+        ("colors", json_list([json_object([
+            ("filter", filter_json(rule.filter))
+            ("target", match rule.target {
+                .Row => json_text("row")
+                .Cell(property) => json_variant("cell", json_id(property.uuid))
+            })
+            ("color", json_text(color_name(rule.color)))
+        ]) for rule in view.colors]))
+        ("properties", json_list([json_object([
+            ("property", json_id(p.property.uuid))
+            ("visible", .Bool(p.visible))
+            ("width", json_option(p.width) { w => json_u64(w.to_u64()) })
+            ("calculation", json_option(p.calculation) { c => json_text(calculation_name(c)) })
+        ]) for p in view.properties]))
+        ("parent_item", json_option(view.parent_item) { p => json_id(p.uuid) })
+        ("wrap", .Bool(view.wrap))
+        ("page_icon", .Bool(view.page_icon))
+        ("row_limit", json_option(view.row_limit) { n => json_u64(n.to_u64()) })
+        ("open_in", json_text(open_in_name(view.open_in)))
+        ("frozen", json_u64(view.frozen.to_u64()))
+        ("vertical_lines", .Bool(view.vertical_lines))
+        ("card_size", json_text(card_size_name(view.card_size)))
+        ("preview", match view.preview {
+            .None => json_text("none")
+            .Cover => json_text("cover")
+            .Content => json_text("content")
+            .Files(property) => json_variant("files", json_id(property.uuid))
+        })
+        ("image_fit", json_text(image_fit_name(view.image_fit)))
+        ("color_columns", .Bool(view.color_columns))
+    ])
+}
+
+priv fn filter_json(filter: core.Filter) -> std.json.Value {
+    match filter {
+        .Rule { property, condition } => json_variant("rule", json_object([
+            ("property", json_id(property.uuid))
+            ("condition", match condition {
+                .Empty => json_text("empty")
+                .NotEmpty => json_text("not_empty")
+                .Is(value) => json_variant("is", value_json(value))
+                .IsNot(value) => json_variant("is_not", value_json(value))
+                .Contains(value) => json_variant("contains", value_json(value))
+                .NotContains(value) => json_variant("not_contains", value_json(value))
+                .StartsWith(text) => json_variant("starts_with", json_text(text))
+                .EndsWith(text) => json_variant("ends_with", json_text(text))
+                .Less(value) => json_variant("less", value_json(value))
+                .AtMost(value) => json_variant("at_most", value_json(value))
+                .Greater(value) => json_variant("greater", value_json(value))
+                .AtLeast(value) => json_variant("at_least", value_json(value))
+                .Within(window) => json_variant("within", window_json(window))
+            })
+        ]))
+        .All(filters) => json_variant("all", json_list([filter_json(f) for f in filters]))
+        .Any(filters) => json_variant("any", json_list([filter_json(f) for f in filters]))
+    }
+}
+
+priv fn window_json(window: core.Window) -> std.json.Value {
+    let (name, count, period) = match window {
+        .Past { count, period } => ("past", Option.Some(count), period)
+        .This(period) => ("this", Option<u32>.None, period)
+        .Next { count, period } => ("next", Option.Some(count), period)
+    }
+    let fields: Vec<(str, std.json.Value)> = [("period", json_text(period_name(period)))]
+    if count is .Some(n) { fields.push(("count", json_u64(n.to_u64()))) }
+    json_variant(name, json_object(move fields))
+}
+
+priv fn grouping_json(grouping: core.Grouping) -> std.json.Value {
+    json_object([
+        ("property", json_id(grouping.property.uuid))
+        ("by", match grouping.by {
+            .Value => json_text("value")
+            .Initial => json_text("initial")
+            .Date(period) => json_variant("date", json_text(period_name(period)))
+            .Number { start, size } => json_variant("number", json_object([("start", json_f64(start)), ("size", json_f64(size))]))
+        })
+        ("order", json_text(group_order_name(grouping.order)))
+        ("hide_empty", .Bool(grouping.hide_empty))
+        ("groups", json_list([json_object([
+            ("key", match state.key {
+                .Empty => json_text("empty")
+                .Choice(choice) => json_variant("choice", json_id(choice.uuid))
+                .Checkbox(checked) => json_variant("checkbox", .Bool(checked))
+                .Page(page) => json_variant("page", json_id(page.uuid))
+                .Text(text) => json_variant("text", json_text(text))
+                .Date(day) => json_variant("date", json_date(day))
+                .Number(start) => json_variant("number", json_f64(start))
+            })
+            ("hidden", .Bool(state.hidden))
+            ("collapsed", .Bool(state.collapsed))
+        ]) for state in grouping.groups]))
+    ])
+}

@@ -1,6 +1,6 @@
 namespace store
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Error {
     /// The database comes from a newer version of the app.
     Newer { version: i64 }
@@ -8,6 +8,8 @@ pub enum Error {
     NotPrepared
     /// The database has no new backup, so nothing was migrated.
     BackupFailed { reason: BackupFailure }
+    /// This record isn't in the form that `save` writes. `id` has the ids in its key.
+    Corrupt { table: str, id: str }
 }
 
 /// Creates the database at `path`, or brings it to the current schema. Each migration is one
@@ -58,21 +60,6 @@ pub layer Durable: sql.Db needs { sql.Db, sql.sqlite.Sqlite } fails { Error, sql
         sql.Db.exec_script(s)?
     }
     ..
-}
-
-/// The pages outside the trash that have every word of `text`, best match first. Accents and case
-/// don't matter, and each word also matches the start of a longer one.
-pub fn search(text: str) -> Vec<core.PageId> needs { sql.Db } fails { sql.Error } {
-    let words = [w.clone() for w in text.split(" ") if !w.is_empty()]
-    if words.is_empty() { return [] }
-    // Quotes keep FTS5 from reading the text as its query language.
-    let query = std.text.join(["\"${w.replace("\"", "\"\"")}\"*" for w in words], " ")
-    let ids = sql.column<str>(sql"""
-        SELECT page.id FROM page_fts JOIN page ON page.key = page_fts.rowid
-        WHERE page_fts MATCH $query AND page.deleted_at IS NULL
-        ORDER BY bm25(page_fts)
-        """)?
-    try { [core.PageId { uuid: std.Uuid.parse(id)? } for id in ids] } catch { std.Malformed { .. } => fail .Decode }
 }
 
 priv fn latest_version() -> i64 {

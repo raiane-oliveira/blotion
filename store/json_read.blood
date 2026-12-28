@@ -1,0 +1,474 @@
+namespace store
+
+// The way back from the JSON of `json.blood`. The text may have been damaged, so nothing here builds
+// a value with a restricted range, such as a month, before checking it. The rules of `core`, such as
+// a mark inside its text, are left for `SetRecords`.
+
+/// A cursor on `text`, once all of it is known to be one JSON value.
+priv fn open_json(text: str) -> std.json.Cursor from { text } fails { std.json.Bad } {
+    let bytes: [u8] = text
+    let end: u64 = 0
+    std.json.skip_value(bytes, mut end)?
+    if std.json.skip_ws(bytes, end) != bytes.len() { fail std.json.Bad { at: end, expected: "end", found: .Other } }
+    std.json.Cursor.new(bytes)
+}
+
+priv fn unexpected(c: std.json.Cursor, expected: str) -> std.json.Bad {
+    std.json.Bad { at: c.offset(), expected: expected.clone(), found: .Other }
+}
+
+/// The name of a variant. Its content, if it has one, is the field with that name.
+priv fn read_variant(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Str { return c.as_str()? }
+    let members = c
+    let .Some(name) = (members.next_field()?.map() { move f => f.key_str()? }) else { fail unexpected(c, "variant") }
+    if members.next_field()?.is_some() { fail unexpected(c, "variant") }
+    name
+}
+
+priv fn read_list<T>(c: std.json.Cursor, read: |std.json.Cursor| -> T fails E) -> Vec<T> fails { std.json.Bad, E } {
+    let items: Vec<T> = []
+    let at = c
+    while at.next_elem()? is .Some(item) { items.push(read(item)?) }
+    items
+}
+
+/// `.None` for `null`.
+priv fn present(c: std.json.Cursor) -> Option<std.json.Cursor> from { c } fails { std.json.Bad } {
+    if c.kind()? is .Null { .None } else { .Some(c) }
+}
+
+priv fn read_name<T: std.Copy>(c: std.json.Cursor, all: [T], name: |T| -> str) -> T fails { std.json.Bad } {
+    let .Some(item) = named(c.as_str()?, all, name) else { fail unexpected(c, "name") }
+    item
+}
+
+/// Only the form that is written: another spelling of the same id would be another row.
+priv fn parse_id(text: str) -> std.Uuid fails { std.Malformed } {
+    let id = std.Uuid.parse(text)?
+    if id.text() != text { fail std.Malformed { at: 0 } }
+    id
+}
+
+priv fn read_id(c: std.json.Cursor) -> std.Uuid fails { std.json.Bad } { parse_id(c.as_str()?) catch { _ => fail unexpected(c, "id") } }
+priv fn read_page_id(c: std.json.Cursor) -> core.PageId fails { std.json.Bad } { core.PageId { uuid: read_id(c)? } }
+priv fn read_property_id(c: std.json.Cursor) -> core.PropertyId fails { std.json.Bad } { core.PropertyId { uuid: read_id(c)? } }
+priv fn read_database_id(c: std.json.Cursor) -> core.DatabaseId fails { std.json.Bad } { core.DatabaseId { uuid: read_id(c)? } }
+priv fn read_choice_id(c: std.json.Cursor) -> core.ChoiceId fails { std.json.Bad } { core.ChoiceId { uuid: read_id(c)? } }
+
+priv fn read_hash(c: std.json.Cursor) -> core.AssetHash fails { std.json.Bad } {
+    core.AssetHash.parse(c.as_str()?) catch { _ => fail unexpected(c, "hash") }
+}
+
+priv fn read_color(c: std.json.Cursor) -> core.Color fails { std.json.Bad } { read_name(c, COLORS) { x => color_name(x) }? }
+priv fn read_period(c: std.json.Cursor) -> core.Period fails { std.json.Bad } { read_name(c, PERIODS) { x => period_name(x) }? }
+priv fn read_calculation(c: std.json.Cursor) -> core.Calculation fails { std.json.Bad } {
+    read_name(c, CALCULATIONS) { x => calculation_name(x) }?
+}
+
+priv fn read_u32(c: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let n = c.as_u64()?
+    if n > std.u32.MAX.to_u64() { fail unexpected(c, "u32") }
+    n.to_u32()
+}
+
+priv fn read_date(c: std.json.Cursor) -> std.time.Date fails { std.json.Bad } {
+    std.time.parse_date(c.as_str()?) catch { _ => fail unexpected(c, "date") }
+}
+
+/// `text` has only digits.
+priv fn read_digits(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    n
+}
+
+priv fn read_time(c: std.json.Cursor) -> std.time.DateTime fails { std.json.Bad } {
+    let text = c.as_str()?
+    // 2026-12-28T09:30:00.000000000
+    let digits: Vec<u64> = [11, 12, 14, 15, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    if text.len() != 29 || digits.any({ i => text.byte(i) < '0' || text.byte(i) > '9' })
+        || text.byte(10) != 'T' || text.byte(13) != ':' || text.byte(16) != ':' || text.byte(19) != '.' {
+        fail unexpected(c, "time")
+    }
+    let (hour, minute, second) = (read_digits(text[11..13]), read_digits(text[14..16]), read_digits(text[17..19]))
+    if hour > 23 || minute > 59 || second > 59 { fail unexpected(c, "time") }
+    let date = std.time.parse_date(text[0..10]) catch { _ => fail unexpected(c, "date") }
+    std.time.DateTime {
+        date
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(hour.to_u8())
+            minute: std.time.Minute(minute.to_u8())
+            second: std.time.Second(second.to_u8())
+            nano: std.time.Nano(read_digits(text[20..29]).to_u32())
+        }
+    }
+}
+
+priv fn read_icon(c: std.json.Cursor) -> core.Icon fails { std.json.Bad } {
+    match read_variant(c)? {
+        "emoji" => .Emoji(c.field("emoji")?.as_str()?)
+        "image" => .Image(read_hash(c.field("image")?)?)
+        "native" => {
+            let native = c.field("native")?
+            .Native { name: native.field("name")?.as_str()?, color: read_color(native.field("color")?)? }
+        }
+        _ => fail unexpected(c, "icon")
+    }
+}
+
+priv fn read_marks(c: std.json.Cursor) -> Vec<core.Mark> fails { std.json.Bad } {
+    read_list(c) { m => core.Mark {
+        start: m.field("start")?.as_u64()?
+        end: m.field("end")?.as_u64()?
+        style: read_style(m.field("style")?)?
+    } }?
+}
+
+priv fn read_style(c: std.json.Cursor) -> core.Style fails { std.json.Bad } {
+    match read_variant(c)? {
+        "bold" => .Bold
+        "italic" => .Italic
+        "underline" => .Underline
+        "strike" => .Strike
+        "code" => .Code
+        "link" => .Link(c.field("link")?.as_str()?)
+        "color" => .Color(read_color(c.field("color")?)?)
+        "background" => .Background(read_color(c.field("background")?)?)
+        "mention" => .Mention(read_page_id(c.field("mention")?)?)
+        _ => fail unexpected(c, "style")
+    }
+}
+
+/// From the columns `kind` and `attributes` of a block.
+priv fn read_block_kind(kind: str, c: std.json.Cursor) -> core.BlockKind fails { std.json.Bad } {
+    match kind {
+        "paragraph" => .Paragraph
+        "heading_1" => .Heading1
+        "heading_2" => .Heading2
+        "heading_3" => .Heading3
+        "bulleted" => .Bulleted
+        "numbered" => .Numbered
+        "todo" => .Todo(c.field("checked")?.as_bool()?)
+        "toggle" => .Toggle
+        "quote" => .Quote
+        "callout" => .Callout(present(c.field("icon")?)?.map() { move i => read_icon(i)? })
+        "code" => .Code(c.field("language")?.as_str()?)
+        "divider" => .Divider
+        "columns" => .Columns
+        "column" => .Column(c.field("ratio")?.as_f64()?)
+        "image" => .Image(read_hash(c.field("asset")?)?)
+        "bookmark" => .Bookmark {
+            url: c.field("url")?.as_str()?
+            title: c.field("title")?.as_str()?
+            description: c.field("description")?.as_str()?
+            favicon: present(c.field("favicon")?)?.map() { move f => read_hash(f)? }
+        }
+        "page_link" => .PageLink(read_page_id(c.field("page")?)?)
+        "subpage" => .Subpage(read_page_id(c.field("page")?)?)
+        "database" => .Database {
+            database: read_database_id(c.field("database")?)?
+            full_page: c.field("full_page")?.as_bool()?
+        }
+        _ => fail unexpected(c, "block kind")
+    }
+}
+
+priv fn read_choices(c: std.json.Cursor) -> Vec<core.Choice> fails { std.json.Bad } {
+    read_list(c) { o => core.Choice {
+        id: read_choice_id(o.field("id")?)?
+        name: o.field("name")?.as_str()?
+        color: present(o.field("color")?)?.map() { move x => read_color(x)? }
+    } }?
+}
+
+/// From the columns `kind` and `config` of a property.
+priv fn read_property_kind(kind: str, c: std.json.Cursor) -> core.PropertyKind fails { std.json.Bad } {
+    match kind {
+        "title" => .Title
+        "text" => .Text
+        "number" => .Number {
+            format: read_name(c.field("format")?, NUMBER_FORMATS) { x => number_format_name(x) }?
+            decimals: present(c.field("decimals")?)?.map() { move d =>
+                let n = d.as_u64()?
+                if n > 255 { fail unexpected(d, "u8") }
+                n.to_u8()
+            }
+            display: read_display(c.field("display")?)?
+        }
+        "select" => .Select(read_choices(c.field("choices")?)?)
+        "multi_select" => .MultiSelect(read_choices(c.field("choices")?)?)
+        "status" => .Status {
+            todo: read_choices(c.field("todo")?)?
+            doing: read_choices(c.field("doing")?)?
+            done: read_choices(c.field("done")?)?
+        }
+        "date" => .Date
+        "checkbox" => .Checkbox
+        "url" => .Url
+        "email" => .Email
+        "phone" => .Phone
+        "files" => .Files
+        "created_time" => .CreatedTime
+        "last_edited_time" => .LastEditedTime
+        "created_by" => .CreatedBy
+        "last_edited_by" => .LastEditedBy
+        "id" => .Id { prefix: c.field("prefix")?.as_str()?, next: c.field("next")?.as_u64()? }
+        "relation" => .Relation {
+            database: read_database_id(c.field("database")?)?
+            single: c.field("single")?.as_bool()?
+            pair: present(c.field("pair")?)?.map() { move p => read_property_id(p)? }
+        }
+        "rollup" => .Rollup {
+            relation: read_property_id(c.field("relation")?)?
+            property: read_property_id(c.field("property")?)?
+            calculation: present(c.field("calculation")?)?.map() { move x => read_calculation(x)? }
+        }
+        "formula" => .Formula(c.field("source")?.as_str()?)
+        "person" => .Person
+        "button" => .Button {
+            label: c.field("label")?.as_str()?
+            actions: read_list(c.field("actions")?) { a => read_action(a)? }?
+        }
+        "place" => .Place
+        _ => fail unexpected(c, "property kind")
+    }
+}
+
+priv fn read_display(c: std.json.Cursor) -> core.NumberDisplay fails { std.json.Bad } {
+    match read_variant(c)? {
+        "number" => .Number
+        "bar" => .Bar(read_gauge(c.field("bar")?)?)
+        "ring" => .Ring(read_gauge(c.field("ring")?)?)
+        _ => fail unexpected(c, "display")
+    }
+}
+
+priv fn read_gauge(c: std.json.Cursor) -> core.Gauge fails { std.json.Bad } {
+    core.Gauge {
+        total: c.field("total")?.as_f64()?
+        color: present(c.field("color")?)?.map() { move x => read_color(x)? }
+        show_number: c.field("show_number")?.as_bool()?
+    }
+}
+
+priv fn read_action(c: std.json.Cursor) -> core.Action fails { std.json.Bad } {
+    match read_variant(c)? {
+        "set_value" => .SetValue {
+            property: read_property_id(c.field("set_value")?.field("property")?)?
+            value: present(c.field("set_value")?.field("value")?)?.map() { move v => read_value(v)? }
+        }
+        "add_row" => .AddRow(read_database_id(c.field("add_row")?)?)
+        "open_page" => .OpenPage(read_page_id(c.field("open_page")?)?)
+        "open_url" => .OpenUrl(c.field("open_url")?.as_str()?)
+        _ => fail unexpected(c, "action")
+    }
+}
+
+priv fn read_value(c: std.json.Cursor) -> core.Value fails { std.json.Bad } {
+    match read_variant(c)? {
+        "title" => .Title(c.field("title")?.as_str()?)
+        "text" => .Text(core.RichText { text: c.field("text")?.field("text")?.as_str()?, marks: read_marks(c.field("text")?.field("marks")?)? })
+        "number" => .Number(c.field("number")?.as_f64()?)
+        "select" => .Select(read_choice_id(c.field("select")?)?)
+        "multi_select" => .MultiSelect(read_list(c.field("multi_select")?) { x => read_choice_id(x)? }?)
+        "status" => .Status(read_choice_id(c.field("status")?)?)
+        "date" => .Date(read_when(c.field("date")?)?)
+        "checkbox" => .Checkbox(c.field("checkbox")?.as_bool()?)
+        "url" => .Url(c.field("url")?.as_str()?)
+        "email" => .Email(c.field("email")?.as_str()?)
+        "phone" => .Phone(c.field("phone")?.as_str()?)
+        "files" => .Files(read_list(c.field("files")?) { f =>
+            core.File { asset: read_hash(f.field("asset")?)?, name: f.field("name")?.as_str()? }
+        }?)
+        "created_time" => .CreatedTime(std.time.Timestamp { ns: c.field("created_time")?.as_i64()? })
+        "last_edited_time" => .LastEditedTime(std.time.Timestamp { ns: c.field("last_edited_time")?.as_i64()? })
+        "created_by" => .CreatedBy(c.field("created_by")?.as_str()?)
+        "last_edited_by" => .LastEditedBy(c.field("last_edited_by")?.as_str()?)
+        "id" => .Id(c.field("id")?.as_u64()?)
+        "relation" => .Relation(read_list(c.field("relation")?) { x => read_page_id(x)? }?)
+        "rollup" => .Rollup(read_computed(c.field("rollup")?)?)
+        "formula" => .Formula(read_computed(c.field("formula")?)?)
+        "person" => .Person(read_list(c.field("person")?) { x => x.as_str()? }?)
+        "place" => .Place {
+            text: c.field("place")?.field("text")?.as_str()?
+            coordinates: present(c.field("place")?.field("coordinates")?)?.map() { move x =>
+                core.Coordinates { latitude: x.field("latitude")?.as_f64()?, longitude: x.field("longitude")?.as_f64()? }
+            }
+        }
+        _ => fail unexpected(c, "value")
+    }
+}
+
+priv fn read_computed(c: std.json.Cursor) -> core.Computed fails { std.json.Bad } {
+    match read_variant(c)? {
+        "text" => .Text(c.field("text")?.as_str()?)
+        "number" => .Number(c.field("number")?.as_f64()?)
+        "checkbox" => .Checkbox(c.field("checkbox")?.as_bool()?)
+        "date" => .Date(read_when(c.field("date")?)?)
+        "list" => {
+            // Without `read_list`, whose closure can't call the function it's in.
+            let items: Vec<core.Computed> = []
+            let at = c.field("list")?
+            while at.next_elem()? is .Some(item) { items.push(read_computed(item)?) }
+            .List(move items)
+        }
+        _ => fail unexpected(c, "result")
+    }
+}
+
+priv fn read_when(c: std.json.Cursor) -> core.When fails { std.json.Bad } {
+    match read_variant(c)? {
+        "day" => .Day(read_date(c.field("day")?)?)
+        "time" => .Time(read_time(c.field("time")?)?)
+        "days" => {
+            let days = c.field("days")?
+            .Days { start: read_date(days.field("start")?)?, end: read_date(days.field("end")?)? }
+        }
+        "times" => {
+            let times = c.field("times")?
+            .Times { start: read_time(times.field("start")?)?, end: read_time(times.field("end")?)? }
+        }
+        _ => fail unexpected(c, "date")
+    }
+}
+
+/// Puts the settings from the column `config` in a view.
+priv fn read_view_config(mut view: core.View, c: std.json.Cursor) fails { std.json.Bad } {
+    view.filter = read_filter(c.field("filter")?)?
+    view.sorts = read_list(c.field("sorts")?) { s =>
+        core.Sort { property: read_property_id(s.field("property")?)?, descending: s.field("descending")?.as_bool()? }
+    }?
+    view.group = present(c.field("group")?)?.map() { move g => read_grouping(g)? }
+    view.subgroup = present(c.field("subgroup")?)?.map() { move g => read_grouping(g)? }
+    view.colors = read_list(c.field("colors")?) { r => core.ColorRule {
+        filter: read_filter(r.field("filter")?)?
+        target: read_target(r.field("target")?)?
+        color: read_color(r.field("color")?)?
+    } }?
+    view.properties = read_list(c.field("properties")?) { p => core.ViewProperty {
+        property: read_property_id(p.field("property")?)?
+        visible: p.field("visible")?.as_bool()?
+        width: present(p.field("width")?)?.map() { move x => read_u32(x)? }
+        calculation: present(p.field("calculation")?)?.map() { move x => read_calculation(x)? }
+    } }?
+    view.parent_item = present(c.field("parent_item")?)?.map() { move p => read_property_id(p)? }
+    view.wrap = c.field("wrap")?.as_bool()?
+    view.page_icon = c.field("page_icon")?.as_bool()?
+    view.row_limit = present(c.field("row_limit")?)?.map() { move x => read_u32(x)? }
+    view.open_in = read_name(c.field("open_in")?, OPEN_INS) { x => open_in_name(x) }?
+    view.frozen = read_u32(c.field("frozen")?)?
+    view.vertical_lines = c.field("vertical_lines")?.as_bool()?
+    view.card_size = read_name(c.field("card_size")?, CARD_SIZES) { x => card_size_name(x) }?
+    view.preview = read_preview(c.field("preview")?)?
+    view.image_fit = read_name(c.field("image_fit")?, IMAGE_FITS) { x => image_fit_name(x) }?
+    view.color_columns = c.field("color_columns")?.as_bool()?
+}
+
+priv fn read_target(c: std.json.Cursor) -> core.ColorTarget fails { std.json.Bad } {
+    match read_variant(c)? {
+        "row" => .Row
+        "cell" => .Cell(read_property_id(c.field("cell")?)?)
+        _ => fail unexpected(c, "target")
+    }
+}
+
+priv fn read_preview(c: std.json.Cursor) -> core.Preview fails { std.json.Bad } {
+    match read_variant(c)? {
+        "none" => .None
+        "cover" => .Cover
+        "content" => .Content
+        "files" => .Files(read_property_id(c.field("files")?)?)
+        _ => fail unexpected(c, "preview")
+    }
+}
+
+priv fn read_filter(c: std.json.Cursor) -> core.Filter fails { std.json.Bad } {
+    match read_variant(c)? {
+        "rule" => .Rule {
+            property: read_property_id(c.field("rule")?.field("property")?)?
+            condition: read_condition(c.field("rule")?.field("condition")?)?
+        }
+        "all" => .All(read_filters(c.field("all")?)?)
+        "any" => .Any(read_filters(c.field("any")?)?)
+        _ => fail unexpected(c, "filter")
+    }
+}
+
+/// Without `read_list`, whose closure can't call the function it's in.
+priv fn read_filters(c: std.json.Cursor) -> Vec<core.Filter> fails { std.json.Bad } {
+    let filters: Vec<core.Filter> = []
+    let at = c
+    while at.next_elem()? is .Some(item) { filters.push(read_filter(item)?) }
+    filters
+}
+
+priv fn read_condition(c: std.json.Cursor) -> core.Condition fails { std.json.Bad } {
+    match read_variant(c)? {
+        "empty" => .Empty
+        "not_empty" => .NotEmpty
+        "is" => .Is(read_value(c.field("is")?)?)
+        "is_not" => .IsNot(read_value(c.field("is_not")?)?)
+        "contains" => .Contains(read_value(c.field("contains")?)?)
+        "not_contains" => .NotContains(read_value(c.field("not_contains")?)?)
+        "starts_with" => .StartsWith(c.field("starts_with")?.as_str()?)
+        "ends_with" => .EndsWith(c.field("ends_with")?.as_str()?)
+        "less" => .Less(read_value(c.field("less")?)?)
+        "at_most" => .AtMost(read_value(c.field("at_most")?)?)
+        "greater" => .Greater(read_value(c.field("greater")?)?)
+        "at_least" => .AtLeast(read_value(c.field("at_least")?)?)
+        "within" => .Within(read_window(c.field("within")?)?)
+        _ => fail unexpected(c, "condition")
+    }
+}
+
+priv fn read_window(c: std.json.Cursor) -> core.Window fails { std.json.Bad } {
+    let name = read_variant(c)?
+    let period = read_period(c.field(name)?.field("period")?)?
+    match name {
+        "past" => .Past { count: read_u32(c.field("past")?.field("count")?)?, period }
+        "this" => .This(period)
+        "next" => .Next { count: read_u32(c.field("next")?.field("count")?)?, period }
+        _ => fail unexpected(c, "window")
+    }
+}
+
+priv fn read_grouping(c: std.json.Cursor) -> core.Grouping fails { std.json.Bad } {
+    core.Grouping {
+        property: read_property_id(c.field("property")?)?
+        by: read_group_by(c.field("by")?)?
+        order: read_name(c.field("order")?, GROUP_ORDERS) { x => group_order_name(x) }?
+        hide_empty: c.field("hide_empty")?.as_bool()?
+        groups: read_list(c.field("groups")?) { g => core.GroupState {
+            key: read_group_key(g.field("key")?)?
+            hidden: g.field("hidden")?.as_bool()?
+            collapsed: g.field("collapsed")?.as_bool()?
+        } }?
+    }
+}
+
+priv fn read_group_by(c: std.json.Cursor) -> core.GroupBy fails { std.json.Bad } {
+    match read_variant(c)? {
+        "value" => .Value
+        "initial" => .Initial
+        "date" => .Date(read_period(c.field("date")?)?)
+        "number" => {
+            let steps = c.field("number")?
+            .Number { start: steps.field("start")?.as_f64()?, size: steps.field("size")?.as_f64()? }
+        }
+        _ => fail unexpected(c, "grouping")
+    }
+}
+
+priv fn read_group_key(c: std.json.Cursor) -> core.GroupKey fails { std.json.Bad } {
+    match read_variant(c)? {
+        "empty" => .Empty
+        "choice" => .Choice(read_choice_id(c.field("choice")?)?)
+        "checkbox" => .Checkbox(c.field("checkbox")?.as_bool()?)
+        "page" => .Page(read_page_id(c.field("page")?)?)
+        "text" => .Text(c.field("text")?.as_str()?)
+        "date" => .Date(read_date(c.field("date")?)?)
+        "number" => .Number(c.field("number")?.as_f64()?)
+        _ => fail unexpected(c, "group")
+    }
+}

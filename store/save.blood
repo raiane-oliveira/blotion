@@ -1,0 +1,183 @@
+namespace store
+
+/// Writes what `changes` touched, as it is in `w`, and brings the search index along, all in one
+/// transaction. `w` is the workspace after the changes, and `changes` come from `core.History`.
+///
+/// After a failure, call it again with the same changes, plus any made since: the result is the same
+/// even if the failed call did reach the disk. On a full disk the session may be lost, and every call
+/// fails until the database is opened again.
+pub fn save(w: core.Workspace, changes: [core.Change]) needs { sql.Db } fails { sql.Error } {
+    let ids: Set<core.RecordId> = Set.new()
+    for change in changes { for id in change.records { ids.insert(id) } }
+    if ids.is_empty() { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let tx_id = tx.id()
+        provide { sql.InTx(tx_id) } { save_records(w, ids.items_view())? }
+    })?
+}
+
+priv fn save_records(w: core.Workspace, ids: [core.RecordId]) needs { sql.Db } fails { sql.Error } {
+    // The pages whose texts may have changed.
+    let touched: Set<core.PageId> = Set.new()
+    for id in ids {
+        match id {
+            .Page(page) => {
+                touched.insert(page)
+                save_page(w, page)?
+            }
+            .Block(block) => {
+                // Where the block was, which only the database knows once it's erased.
+                if sql"SELECT page_id FROM block WHERE id = ${block.uuid.text()}".scalar_opt<str>()? is .Some(before) {
+                    touched.insert(core.PageId { uuid: std.Uuid.parse(before) catch { _ => fail .Decode } })
+                }
+                if w.blocks.get_view(block) is .Some(b) { touched.insert(b.page) }
+                save_block(w, block)?
+            }
+            .Database(database) => save_database(w, database)?
+            .Property(property) => save_property(w, property)?
+            .Value(cell) => {
+                touched.insert(cell.row)
+                save_value(w, cell)?
+            }
+            .View(view) => save_view(w, view)?
+        }
+    }
+    index_pages(w, touched)?
+}
+
+priv fn save_page(w: core.Workspace, id: core.PageId) needs { sql.Db } fails { sql.Error } {
+    let .Some(p) = w.pages.get_view(id) else {
+        let key = sql"DELETE FROM page WHERE id = ${id.uuid.text()} RETURNING key".returning_opt<PageKey>()?
+        if key is .Some(k) { let _ = sql"DELETE FROM page_fts WHERE rowid = ${k.key}".exec()? }
+        return
+    }
+    let parent_page: Option<str> = if p.parent is .Page(above) { .Some(above.uuid.text()) } else { .None }
+    let database: Option<str> = if p.parent is .Database(d) { .Some(d.uuid.text()) } else { .None }
+    let icon = p.icon.clone().map() { move i => icon_json(i).encode() }
+    let cover = p.cover.clone().map() { move c => c.to_str() }
+    let deleted_at = p.deleted_at.map() { move at => at.ns }
+    let _ = sql"""
+        INSERT INTO page(id, parent_page_id, database_id, order_key, title, icon, cover, font, width, created_at, edited_at, deleted_at)
+        VALUES(${id.uuid.text()}, $parent_page, $database, ${p.order.to_str()}, ${p.title}, $icon, $cover,
+            ${font_name(p.font)}, ${width_name(p.width)}, ${p.created_at.ns}, ${p.edited_at.ns}, $deleted_at)
+        ON CONFLICT(id) DO UPDATE SET
+            parent_page_id = excluded.parent_page_id, database_id = excluded.database_id, order_key = excluded.order_key,
+            title = excluded.title, icon = excluded.icon, cover = excluded.cover, font = excluded.font,
+            width = excluded.width, created_at = excluded.created_at, edited_at = excluded.edited_at,
+            deleted_at = excluded.deleted_at
+        """.exec()?
+}
+
+priv fn save_block(w: core.Workspace, id: core.BlockId) needs { sql.Db } fails { sql.Error } {
+    let .Some(b) = w.blocks.get_view(id) else {
+        let _ = sql"DELETE FROM block WHERE id = ${id.uuid.text()}".exec()?
+        return
+    }
+    let parent = b.parent.map() { move p => p.uuid.text() }
+    let (kind, attributes) = block_json(b)
+    let _ = sql"""
+        INSERT INTO block(id, page_id, parent_id, order_key, kind, text, marks, attributes)
+        VALUES(${id.uuid.text()}, ${b.page.uuid.text()}, $parent, ${b.order.to_str()}, $kind, ${b.text.text},
+            ${marks_json(b.text.marks).encode()}, ${attributes.encode()})
+        ON CONFLICT(id) DO UPDATE SET
+            page_id = excluded.page_id, parent_id = excluded.parent_id, order_key = excluded.order_key,
+            kind = excluded.kind, text = excluded.text, marks = excluded.marks, attributes = excluded.attributes
+        """.exec()?
+}
+
+priv fn save_database(w: core.Workspace, id: core.DatabaseId) needs { sql.Db } fails { sql.Error } {
+    let .Some(d) = w.databases.get_view(id) else {
+        let _ = sql"DELETE FROM database WHERE id = ${id.uuid.text()}".exec()?
+        return
+    }
+    let icon = d.icon.clone().map() { move i => icon_json(i).encode() }
+    let deleted_at = d.deleted_at.map() { move at => at.ns }
+    let _ = sql"""
+        INSERT INTO database(id, page_id, title, icon, deleted_at)
+        VALUES(${id.uuid.text()}, ${d.page.uuid.text()}, ${d.title}, $icon, $deleted_at)
+        ON CONFLICT(id) DO UPDATE SET
+            page_id = excluded.page_id, title = excluded.title, icon = excluded.icon, deleted_at = excluded.deleted_at
+        """.exec()?
+}
+
+priv fn save_property(w: core.Workspace, id: core.PropertyId) needs { sql.Db } fails { sql.Error } {
+    let .Some(p) = w.properties.get_view(id) else {
+        let _ = sql"DELETE FROM property WHERE id = ${id.uuid.text()}".exec()?
+        return
+    }
+    let (kind, config) = property_json(p.kind)
+    let _ = sql"""
+        INSERT INTO property(id, database_id, order_key, name, kind, config)
+        VALUES(${id.uuid.text()}, ${p.database.uuid.text()}, ${p.order.to_str()}, ${p.name}, $kind, ${config.encode()})
+        ON CONFLICT(id) DO UPDATE SET
+            database_id = excluded.database_id, order_key = excluded.order_key, name = excluded.name,
+            kind = excluded.kind, config = excluded.config
+        """.exec()?
+}
+
+priv fn save_view(w: core.Workspace, id: core.ViewId) needs { sql.Db } fails { sql.Error } {
+    let .Some(v) = w.views.get_view(id) else {
+        let _ = sql"DELETE FROM \"view\" WHERE id = ${id.uuid.text()}".exec()?
+        return
+    }
+    let _ = sql"""
+        INSERT INTO "view"(id, database_id, block_id, order_key, name, kind, config)
+        VALUES(${id.uuid.text()}, ${v.database.uuid.text()}, ${v.block.uuid.text()}, ${v.order.to_str()}, ${v.name},
+            ${view_kind_name(v.kind)}, ${view_json(v).encode()})
+        ON CONFLICT(id) DO UPDATE SET
+            database_id = excluded.database_id, block_id = excluded.block_id, order_key = excluded.order_key,
+            name = excluded.name, kind = excluded.kind, config = excluded.config
+        """.exec()?
+}
+
+/// A relation goes to its own table, and every other value to `value`.
+priv fn save_value(w: core.Workspace, cell: core.Cell) needs { sql.Db } fails { sql.Error } {
+    let (row, property) = (cell.row.uuid.text(), cell.property.uuid.text())
+    let value = w.values.get_view(cell)
+    let targets: Vec<core.PageId> = []
+    if value is .Some(.Relation(pages)) { targets = pages.clone() }
+    save_relation(row, property, targets)?
+    if value is .Some(v) && !(v is .Relation(_)) {
+        let _ = sql"""
+            INSERT INTO value(row_id, property_id, value) VALUES($row, $property, ${value_json(v).encode()})
+            ON CONFLICT(row_id, property_id) DO UPDATE SET value = excluded.value
+            """.exec()?
+    } else {
+        let _ = sql"DELETE FROM value WHERE row_id = $row AND property_id = $property".exec()?
+    }
+}
+
+/// Only the order of `position` matters, not the numbers, so a row already in its place isn't
+/// written: a page can be related to thousands of others.
+priv fn save_relation(row: str, property: str, targets: [core.PageId]) needs { sql.Db } fails { sql.Error } {
+    let wanted: Set<str> = Set.with_capacity(targets.len())
+    for target in targets { wanted.insert(target.uuid.text()) }
+    let current: Map<str, i64> = Map.new()
+    for link in sql"SELECT target_id, position FROM relation WHERE property_id = $property AND source_id = $row".query_as<Link>()? {
+        if wanted.contains(link.target_id) {
+            current.insert(link.target_id.clone(), link.position)
+        } else {
+            let _ = sql"""
+                DELETE FROM relation WHERE property_id = $property AND source_id = $row AND target_id = ${link.target_id}
+                """.exec()?
+        }
+    }
+    let last: i64 = -1
+    for target in wanted.items_view() {
+        if current.get_cloned(target) is .Some(position) && position > last {
+            last = position
+            continue
+        }
+        last += 1
+        let _ = sql"""
+            INSERT INTO relation(property_id, source_id, target_id, position) VALUES($property, $row, $target, $last)
+            ON CONFLICT(property_id, source_id, target_id) DO UPDATE SET position = excluded.position
+            """.exec()?
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct PageKey { key: i64 }
+
+@derive(sql.Row)
+priv struct Link { target_id: str, position: i64 }
