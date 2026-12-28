@@ -1,0 +1,126 @@
+namespace store
+
+/// How many days that have a backup keep theirs. Days without one don't count.
+priv const KEPT_DAYS: u64 = 7
+
+@derive(Copy, Eq, Show)
+pub enum BackupFailure {
+    /// A file or directory operation failed, such as on a full disk.
+    Disk
+    /// The database couldn't be read, or is over the 128 MiB that can be copied.
+    Database
+    /// The copy didn't pass `integrity_check`.
+    Integrity
+}
+
+/// Copies the database at `path` into `backups/`, next to it. One copy a day is enough, except
+/// before a migration, which needs the data as it is now: that copy also carries the version it
+/// was taken at.
+priv fn back_up(path: str, version: i64, migrating: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    try {
+        let parent = parent_dir(path)
+        let dir = std.path.join(parent, "backups")
+        let name = std.path.file_name(path)?
+        let today = std.time.utc(std.sys.Clock.wall()).date
+        let tag = if migrating { ".v$version" } else { "" }
+        let target = std.path.join(dir, "$name.${std.time.format_date(today)}$tag.bak")
+        if !migrating && std.sys.Fs.exists(target)? { return }
+
+        std.sys.Fs.make_dir_all(dir)?
+        sync_dir(parent)?
+        // The copy takes its name only after it's checked, so every `.bak` is a whole database.
+        let partial = std.path.join(dir, "$name.partial")
+        defer { let _ = try std.sys.Fs.remove(partial) }
+        std.sys.Fs.write_durable(partial, snapshot(path)?.view_of(), .Stable)?
+        check_integrity(partial)?
+        std.sys.Fs.rename(partial, target)?
+        sync_dir(dir)?
+        remove_old_backups(dir, name, today)
+    } catch {
+        std.sys.IoError { .. } => fail .BackupFailed(.Disk)
+        std.NotFound { .. } => fail .BackupFailed(.Disk)
+        Error.BackupFailed(reason) => fail .BackupFailed(reason)
+        _ => ?
+    }
+}
+
+/// The committed database, including what is only in the WAL, as a standalone file image. SQLite's
+/// `VACUUM INTO` and backup API aren't available, and copying the file would leave the WAL out. It
+/// reads through a read-only connection, which changes neither the database nor the WAL.
+priv fn snapshot(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db: u64 = 0
+    if bsqlite.c_bs_open(std.bytes.of_str(path).view_of(), bsqlite.ABI_READER, mut db) != bsqlite.ABI_OK {
+        fail .BackupFailed(.Database)
+    }
+    defer { let _ = bsqlite.c_bs_close(db) }
+    // The read transaction keeps a writer from changing the pages between the two calls.
+    let begin = std.bytes.of_str("BEGIN; SELECT 1 FROM sqlite_schema")
+    if bsqlite.c_bs_exec(db, begin.view_of()) != bsqlite.ABI_OK { fail .BackupFailed(.Database) }
+    let size: u64 = 0
+    let none: Vec<u8> = []
+    if bsqlite.c_bs_export_db(db, mut none.items.slice_mut(0, 0), mut size) != bsqlite.ABI_OK {
+        fail .BackupFailed(.Database)
+    }
+    let image = Vec.filled<u8>(size, 0)
+    if bsqlite.c_bs_export_db(db, mut image.items.slice_mut(0, size), mut size) != bsqlite.ABI_OK {
+        fail .BackupFailed(.Database)
+    }
+    image
+}
+
+priv fn check_integrity(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let report = db.query("PRAGMA integrity_check")?
+        if report.len() != 1 || report.rows[0].vals[0].as_str() != .Some("ok") {
+            fail .BackupFailed(.Integrity)
+        }
+    } catch {
+        Error.BackupFailed(reason) => fail .BackupFailed(reason)
+        _ => fail .BackupFailed(.Integrity)
+    }
+}
+
+/// Failures are left for the next backup to retry: the new copy is already in place, so they're no
+/// reason to stop.
+///
+/// Only files named exactly as `back_up` names them are removed. Those dated after `today`, left by
+/// a clock that was ahead, neither count nor go away, so they can't push out the real ones.
+priv fn remove_old_backups(dir: str, name: str, today: std.time.Date) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    let found: Vec<(std.time.Date, str)> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let .Some(date) = backup_date(entry.name, name) else { continue }
+        if date <= today { found.push((date, entry.name.clone())) }
+    }
+    let days: Vec<std.time.Date> = []
+    for (date, _) in found {
+        if !days.contains(date) { days.push(date) }
+    }
+    if days.len() <= KEPT_DAYS { return }
+    days.sort()
+    let oldest_kept = days[days.len() - KEPT_DAYS]
+    for (date, file) in found {
+        if date < oldest_kept && (try std.sys.Fs.remove(std.path.join(dir, file))).is_err() { return }
+    }
+}
+
+/// The day of `file`, when it's a backup of the database called `name`.
+priv fn backup_date(file: str, name: str) -> Option<std.time.Date> {
+    let prefix = "$name."
+    if !file.starts_with(prefix) || !file.ends_with(".bak") { return .None }
+    let middle = file[prefix.len()..file.len() - ".bak".len()].clone()
+    let parts = middle.split(".")
+    if parts.len() > 2 { return .None }
+    if parts.len() == 2 {
+        let tag = parts[1].clone()
+        if tag.len() < 2 || !tag.starts_with("v") { return .None }
+        let version: Option<u64> = try std.num.parse_u64(tag[1..tag.len()])
+        if version.is_none() { return .None }
+    }
+    let date = (try std.time.parse_date(parts[0])).ok()?
+    if std.time.format_date(date) != parts[0] { return .None }
+    .Some(date)
+}

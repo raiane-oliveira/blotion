@@ -1,0 +1,28 @@
+namespace store
+
+/// Where the file with this content is, in `assets/` next to the database at `db_path`.
+pub fn asset_path(db_path: str, hash: core.AssetHash) -> str {
+    std.path.join(std.path.join(parent_dir(db_path), "assets"), hash.to_str())
+}
+
+/// Stores `bytes` under the SHA-256 of their content, and records them in `asset` with `kind` and
+/// `name`. Content that is already there is kept, with its first record.
+///
+/// The file is on disk before the record is written, so a failure in between leaves at most a file
+/// without a record, never a record without a file. Trying again is safe.
+pub fn add_asset(db_path: str, bytes: [u8], kind: str, name: str) -> core.AssetHash needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error, core.Error } {
+    let digest = std.crypto.sha256(bytes)
+    let hex = std.enc.hex_str(digest)
+    let hash = core.AssetHash.parse(hex)?
+    let parent = parent_dir(db_path)
+    let dir = std.path.join(parent, "assets")
+    let path = asset_path(db_path, hash)
+    std.sys.Fs.make_dir_all(dir)?
+    sync_dir(parent)?
+    // `write_durable` renames a synced temporary file, so a file under this name is complete.
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.write_durable(path, bytes, .Stable)? }
+    // Also for a file found there: the call that wrote it may have failed to sync the directory.
+    sync_dir(dir)?
+    let _ = sql"INSERT INTO asset VALUES($hex, $kind, $name) ON CONFLICT(hash) DO NOTHING".exec()?
+    hash
+}
