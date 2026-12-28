@@ -1,0 +1,223 @@
+namespace app
+
+priv const SIDEBAR_W: f32 = 248.0
+priv const ROW_H: f32 = 28.0
+priv const INDENT: f32 = 14.0
+/// Deeper pages are drawn at this depth, so that their titles still fit.
+priv const MOST_INDENTS: u64 = 8
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.is_dark())
+    let root = v.style(ui.Style { bg: .Some(p.page) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if s.open_error is .Some(error) {
+            let (title, body) = open_error_text(error)
+            draw_message(title, body, .Some(s.session.path.clone()), .Some(("Tentar de novo", Msg.OpenDatabase)), p, mut v)
+            return
+        }
+        v.row("app", ui.Box { h: .Fill }) { mut v =>
+            draw_sidebar(s, p, mut v)
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                draw_top_bar(s, p, mut v)
+                draw_banners(s, p, mut v)
+                if s.navigation.current is .Some(id) && s.session.workspace.pages.get_view(id) is .Some(page) {
+                    draw_page(page, p, mut v)
+                } else if s.tree.is_empty() {
+                    let body = "Crie uma página para começar. Se não era isso que você esperava, confira se este é o banco certo."
+                    draw_message("Nenhuma página por aqui", body, .Some(s.session.path.clone()), .Some(("Criar página", Msg.CreatePage)), p, mut v)
+                } else {
+                    draw_message("Nenhuma página aberta", "Escolha uma página na barra lateral.", .None, .None, p, mut v)
+                }
+            }
+        }
+        draw_closing(s, p, mut v)
+        v.key(.Left, ui.Mods { opt: true }, .Back)
+        v.key(.Right, ui.Mods { opt: true }, .Forward)
+        v.key(.Char('z'), ui.Mods { ctrl: true }, .Undo)
+        v.key(.Char('z'), ui.Mods { ctrl: true, shift: true }, .Redo)
+    }
+}
+
+priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(p.sidebar) })
+    let name = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let section = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, style: side }) { mut v =>
+        v.row("name", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => v.text("text", core.app_name(), name) }
+        v.scroll("pages", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            if !s.favorites.is_empty() {
+                v.col("favorites", ui.Box { gap: 1.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+                    v.row("section", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("text", "Favoritos", section) }
+                    for page in s.favorites { draw_page_row(s, TreeRow { page, depth: 0, has_children: false, expanded: false }, false, p, mut v) }
+                }
+            }
+            v.col("tree", ui.Box { gap: 1.0 }) { mut v =>
+                v.row("section", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("text", "Páginas", section) }
+                for row in s.tree { draw_page_row(s, row, true, p, mut v) }
+            }
+        }
+        v.row("theme", ui.Box { h: .Fixed(48.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+            for (label, theme) in [("Sistema", ThemeChoice.System), ("Claro", .Light), ("Escuro", .Dark)] {
+                let chosen = s.theme == theme
+                let style = v.style(ui.Style {
+                    bg: .Some(if chosen { p.selected } else { p.sidebar }), hover_bg: .Some(if chosen { p.selected } else { p.hover })
+                    color: .Some(if chosen { p.text } else { p.muted }), radius: 6.0
+                    font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+                })
+                v.button_box(label, label, .Fill, .Fixed(28.0), style, .ChooseTheme(theme))
+                v.describe_radio(chosen)
+            }
+        }
+    }
+}
+
+/// A page in the sidebar. Only the ones in the tree have the arrow that shows their children.
+priv fn draw_page_row(s: State, row: TreeRow, in_tree: bool, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(page) = s.session.workspace.pages.get_view(row.page) else { return }
+    let open = s.navigation.current == .Some(row.page)
+    let font = ui.Font.sized(14.0, if open { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let style = v.style(ui.Style {
+        bg: .Some(if open { p.selected } else { p.sidebar }), hover_bg: .Some(if open { p.selected } else { p.hover }), radius: 6.0
+    })
+    let text = v.style(ui.Style { color: .Some(p.text), font })
+    let arrow = v.style(ui.Style { hover_bg: .Some(p.border), radius: 4.0 })
+    let left = 4.0 + std.num.min(row.depth, MOST_INDENTS).to_f32() * INDENT
+    let name = title_of(page)
+    v.row(row.page.uuid.text(), ui.Box { h: .Fixed(ROW_H), gap: 4.0, align: .Center, style, pad: ui.Insets { left, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.OpenPage(row.page))
+        v.describe_click_label(name)
+        if in_tree {
+            v.stack("arrow", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: arrow }) { mut v =>
+                if row.has_children {
+                    v.on_click(.ToggleExpanded(row.page))
+                    v.describe_click_label(if row.expanded { "Recolher" } else { "Expandir" })
+                    draw_strokes(if row.expanded { [(6.0, 8.0), (10.0, 12.0), (14.0, 8.0)] } else { [(8.0, 6.0), (12.0, 10.0), (8.0, 14.0)] }, 20.0, p.muted, mut v)
+                }
+            }
+        }
+        draw_strokes([(4.5, 2.5), (9.5, 2.5), (12.5, 5.5), (12.5, 13.5), (4.5, 13.5), (4.5, 2.5)], 17.0, p.muted, mut v)
+        let used = left + 6.0 + 17.0 + 4.0 + (if in_tree { 24.0 } else { 0.0 }) + 16.0
+        let shown = fit_text(name, font, SIDEBAR_W - used, mut v)
+        v.text("title", shown, text)
+    }
+}
+
+priv fn draw_top_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let w = s.session.workspace
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let muted = v.style(ui.Style { color: .Some(p.muted), font })
+    v.row("top", ui.Box { h: .Fixed(44.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        draw_arrow_button("back", "Voltar", 12.0, 16.0, s.navigation.can_go_back(w), .Back, p, mut v)
+        draw_arrow_button("forward", "Avançar", 16.0, 12.0, s.navigation.can_go_forward(w), .Forward, p, mut v)
+        let .Some(id) = s.navigation.current else { return }
+        let .Some(page) = w.pages.get_view(id) else { return }
+        let path: Vec<str> = [title_of(page)]
+        let above = page.parent
+        while above is .Page(parent) && w.pages.get_view(parent) is .Some(next) {
+            path.push(title_of(next))
+            above = next.parent
+        }
+        path.reverse()
+        let action = if page.favorite.is_some() { "Remover dos favoritos" } else { "Adicionar aos favoritos" }
+        let room = v.width() - SIDEBAR_W - 330.0
+        v.text("path", fit_text(std.text.join(path, " / "), font, room, mut v), muted)
+        v.space()
+        if !s.session.pending.is_empty() {
+            v.text("pending", "Não gravado", muted)
+            v.stack("gap", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0) }) { _ => {} }
+        }
+        draw_button("favorite", action, .ToggleFavorite(id), p.page, p, mut v)
+    }
+}
+
+/// A square button with an arrow head: its tip is at the x `tip`, and its two ends at `end`.
+priv fn draw_arrow_button(key: str, label: str, tip: f32, end: f32, enabled: bool, msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { hover_bg: if enabled { .Some(p.hover) } else { .None }, radius: 6.0 })
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style }) { mut v =>
+        if enabled {
+            v.on_click(msg)
+            v.describe_click_label(label)
+        }
+        draw_strokes([(end, 9.0), (tip, 14.0), (end, 19.0)], 28.0, if enabled { p.text } else { p.border }, mut v)
+    }
+}
+
+priv fn draw_banners(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let text = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let pad = ui.Insets.xy(20.0, 8.0)
+    if s.session.save_error is .Some(error) {
+        let style = v.style(ui.Style { bg: .Some(p.error) })
+        v.row("save_error", ui.Box { gap: 12.0, align: .Center, style, pad }) { mut v =>
+            v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("reason", "Não foi possível gravar. ${save_error_text(error)}", text)
+                v.text("pending", pending_text(s.session.pending_titles()), text)
+            }
+            draw_button("retry", "Tentar de novo", .Save, p.error, p, mut v)
+        }
+    }
+    if s.notice is .Some(notice) {
+        let style = v.style(ui.Style { bg: .Some(p.notice) })
+        v.row("notice", ui.Box { gap: 12.0, align: .Center, style, pad }) { mut v =>
+            v.col("text", ui.Box {}) { mut v => v.text("notice", notice, text) }
+            draw_button("dismiss", "Fechar aviso", .DismissNotice, p.notice, p, mut v)
+        }
+    }
+}
+
+priv fn draw_closing(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let text = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    ui.kit.dialog(mut v, "closing", s.closing, "Há mudanças não gravadas", if s.is_dark() { .Dark } else { .Light }, .KeepOpen) { mut v =>
+        if s.session.save_error is .Some(error) { v.text("reason", save_error_text(error), text) }
+        v.text("pending", pending_text(s.session.pending_titles()), text)
+        v.text("loss", "Se fechar agora, elas serão perdidas.", text)
+        v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
+            draw_button("retry", "Tentar gravar e fechar", .Save, p.page, p, mut v)
+            draw_button("keep", "Continuar no Blotion", .KeepOpen, p.page, p, mut v)
+            draw_button("discard", "Fechar e perder as mudanças", .CloseWithoutSaving, p.error, p, mut v)
+        }
+    }
+}
+
+/// A message in the middle of the area, with the file it's about and what can be done.
+priv fn draw_message(title: str, body: str, path: Option<str>, action: Option<(str, Msg)>, p: Palette, mut v: ui.View<Msg>) {
+    let heading = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let text = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    v.row("message", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
+        v.col("text", ui.Box { max_w: 480.0, gap: 12.0 }) { mut v =>
+            v.text("title", title, heading)
+            v.describe_heading()
+            v.text("body", body, text)
+            if path is .Some(file) { v.text("path", "Banco: $file", text) }
+            if action is .Some((label, msg)) { draw_button("action", label, msg, p.page, p, mut v) }
+        }
+    }
+}
+
+priv fn draw_button(key: str, label: str, msg: Msg, bg: ui.Color, p: Palette, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(p.hover), color: .Some(p.text), border: .Some(p.border), border_w: 1.0, radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    v.button_box(key, label, .Hug, .Hug, style, msg)
+}
+
+/// A line through `points`, in a square with sides of `size`.
+priv fn draw_strokes(points: [(f32, f32)], size: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static("icon", ui.Size { w: size, h: size }) { mut c =>
+        for i in 1..points.len {
+            let ((x0, y0), (x1, y1)) = (points[i - 1], points[i])
+            c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width: 1.3, ink })
+        }
+    }
+}
+
+/// `text` or, when it's wider than `room`, as much of its start as fits before an ellipsis.
+priv fn fit_text(text: str, font: ui.Font, room: f32, mut v: ui.View<Msg>) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let (fits, over): (u64, u64) = (0, text.len())
+    while over - fits > 1 {
+        let middle = (fits + over) / 2
+        if v.measure_text("${text[0..text.floor_char_boundary(middle)]}…", font) <= room { fits = middle } else { over = middle }
+    }
+    "${text[0..text.floor_char_boundary(fits)].clone().trim()}…"
+}

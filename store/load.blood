@@ -5,7 +5,8 @@ namespace store
 pub fn load() -> core.Workspace needs { sql.Db } fails { Error, sql.Error, core.Error } {
     let records: Vec<core.Record> = []
     for r in sql"""
-        SELECT id, parent_page_id, database_id, order_key, title, icon, cover, font, width, created_at, edited_at, deleted_at
+        SELECT id, parent_page_id, database_id, order_key, title, icon, cover, font, width, created_at, edited_at, deleted_at,
+            favorite_order
         FROM page
         """.query_as<PageRow>()? {
         records.push(.Page(read_page(r) catch { _ => fail .Corrupt { table: "page", id: r.id.clone() } }))
@@ -57,6 +58,7 @@ priv struct PageRow {
     created_at: i64
     edited_at: i64
     deleted_at: Option<i64>
+    favorite_order: Option<str>
 }
 
 @derive(sql.Row)
@@ -104,6 +106,7 @@ priv fn read_page(r: PageRow) -> core.Page fails { std.json.Bad, std.Malformed, 
         created_at: std.time.Timestamp { ns: r.created_at }
         edited_at: std.time.Timestamp { ns: r.edited_at }
         deleted_at: r.deleted_at.map() { move ns => std.time.Timestamp { ns } }
+        favorite: if r.favorite_order is .Some(text) { .Some(core.OrderKey.parse(text)?) } else { .None }
     }
 }
 

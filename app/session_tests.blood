@@ -1,0 +1,191 @@
+namespace app
+
+priv const DB: str = "/data/blotion.db"
+
+priv fn no_faults() -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: 0, space: 0 } }
+
+/// A database at `DB` with the sample pages.
+priv fn create_database() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, OpenError, core.Error } {
+    std.sys.Fs.make_dir_all("/data")?
+    let s = Session.open(DB)?
+    s.apply(sample_operations()?)?
+    s.save()
+    assert s.pending.is_empty()
+}
+
+/// Why `DB` isn't opened. Neither it nor what is beside it may change.
+priv fn refusal() -> Option<OpenError> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let before = std.sys.Fs.read(DB)?
+    let names = [e.name.clone() for e in std.sys.Fs.list("/data")?]
+    let error: Option<OpenError> = try { let _ = Session.open(DB)?; .None } catch { e => .Some(e) }
+    assert std.sys.Fs.read(DB)? == before
+    assert [e.name.clone() for e in std.sys.Fs.list("/data")? if e.name != "backups"] == [n.clone() for n in names if n != "backups"]
+    error
+}
+
+test "a new database is created empty, and what is saved is there when it opens again" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            assert Session.open(DB)?.workspace == core.Workspace.new()
+            create_database()?
+            let s = Session.open(DB)?
+            assert s.workspace == sample()? && s.pending.is_empty() && s.backup_failure == .None
+            s.apply([toggle_favorite(s.workspace, page_id(4))?])?
+            s.save()
+            assert favorite_pages(Session.open(DB)?.workspace) == [page_id(4)]
+            s.undo()?
+            s.save()
+            assert Session.open(DB)?.workspace == sample()?
+            s.redo()?
+            s.save()
+            assert favorite_pages(Session.open(DB)?.workspace) == [page_id(4)]
+        }
+    }
+}
+
+test "a missing folder is named, and isn't created" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            let refused = try { let _ = Session.open("/absent/blotion.db")?; false } catch {
+                OpenError.NoFolder(folder) => folder == "/absent"
+                _ => ?
+            }
+            assert refused && !std.sys.Fs.exists("/absent")?
+        }
+    }
+}
+
+test "damaged files and files from a newer version are refused, and stay as they were" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            let good = std.sys.Fs.read(DB)?
+
+            std.sys.write_text(DB, std.text.join(["isto não é um banco\n" for _ in 0..500], ""))?
+            assert refusal()? == .Some(.Unreadable)
+
+            std.sys.Fs.write(DB, good.slice(0, good.len() / 2))?
+            assert refusal()?.is_some()
+
+            std.sys.Fs.write(DB, good)?
+            provide { sql.sqlite.Open(DB, .{}) } {
+                let _ = sql"UPDATE page SET order_key = '' WHERE id = ${page_id(1).uuid.text()}".exec()?
+            }
+            assert refusal()? == .Some(.Damaged)
+
+            std.sys.Fs.write(DB, good)?
+            provide { sql.sqlite.Open(DB, .{}) } { let _ = sql"INSERT INTO schema_migrations VALUES(99, 'future', '')".exec()? }
+            assert refusal()? == .Some(.Newer(99))
+        }
+    }
+}
+
+test "without a backup the database opens with a warning, unless it has to be migrated" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            // A file where the folder of the backups should be.
+            std.sys.write_text("/data/backups", "")?
+            let s = Session.open(DB)?
+            assert s.backup_failure == .Some(.Disk) && s.workspace == sample()?
+            s.apply([toggle_favorite(s.workspace, page_id(1))?])?
+            s.save()
+            assert s.pending.is_empty()
+
+            provide { sql.sqlite.Open(DB, .{}) } {
+                let _ = sql"ALTER TABLE page DROP COLUMN favorite_order".exec()?
+                let _ = sql"DELETE FROM schema_migrations WHERE version = 3".exec()?
+            }
+            assert refusal()? == .Some(.NoBackup(.Disk))
+
+            std.sys.Fs.remove("/data/backups")?
+            let migrated = Session.open(DB)?
+            assert migrated.workspace == sample()? && migrated.backup_failure == .None
+        }
+    }
+}
+
+test "a full disk loses nothing: once there is space, all that was pending is saved" {
+    provide { std.sys.Clock.Fixed } {
+        for extra in 0..12 {
+            provide { bsqlite.TraceDisk } {
+                provide { std.sys.SimFs } {
+                    create_database()?
+                    let s = Session.open(DB)?
+                    let used: u64 = 0
+                    for folder in ["/data", "/data/backups"] {
+                        for e in std.sys.Fs.list(folder)? { if e.kind is .File { used += std.sys.Fs.read("$folder/${e.name}")?.len() } }
+                    }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + extra * 512 })
+                    s.apply([toggle_favorite(s.workspace, page_id(1))?])?
+                    s.save()
+                    assert s.save_error == .Some(.Disk) && s.pending.len() == 1
+                    s.apply([.EditPage { page: page_id(2), edit: .Title("Durante a falha"), at: time(5) }])?
+                    s.save()
+                    assert s.save_error == .Some(.Disk) && s.pending.len() == 2
+                    assert s.pending_titles() == ["Página 1", "Durante a falha"]
+
+                    std.sim.Disk.faults(no_faults())
+                    s.save()
+                    assert s.save_error == .None && s.pending.is_empty()
+                    let reopened = Session.open(DB)?
+                    assert reopened.workspace == s.workspace && favorite_pages(reopened.workspace) == [page_id(1)]
+                }
+            }
+        }
+    }
+}
+
+test "whatever disk operation fails, saving again leaves on disk what is in memory" {
+    provide { std.sys.Clock.Fixed } {
+        loop (n: u64 = 1) {
+            let failed = provide { bsqlite.TraceDisk } {
+                provide { std.sys.SimFs } {
+                    create_database()?
+                    let s = Session.open(DB)?
+                    s.apply([toggle_favorite(s.workspace, page_id(1))?])?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+                    s.save()
+                    std.sim.Disk.faults(no_faults())
+                    let failed = s.save_error.is_some()
+                    assert failed == !s.pending.is_empty()
+                    s.save()
+                    assert s.pending.is_empty() && Session.open(DB)?.workspace == s.workspace
+                    failed
+                }
+            }
+            if !failed && n > 12 { break }
+            continue(n + 1)
+        }
+    }
+}
+
+test "a database that went away isn't replaced by an empty one" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            let s = Session.open(DB)?
+            std.sys.Fs.rename(DB, "/data/moved.db")?
+            s.apply([toggle_favorite(s.workspace, page_id(1))?])?
+            s.save()
+            assert s.save_error == .Some(.Missing) && !std.sys.Fs.exists(DB)?
+            std.sys.Fs.rename("/data/moved.db", DB)?
+            s.save()
+            assert s.pending.is_empty() && Session.open(DB)?.workspace == s.workspace
+        }
+    }
+}
+
+test "pending changes are named by the page they are in" {
+    let s = Session { path: DB }
+    s.apply(sample_operations()?)?
+    s.pending = []
+    let block = core.Block { id: core.BlockId { uuid: std.Uuid.v7_from(50, 0, 0) }, page: page_id(2), parent: .None, order: core.OrderKey.parse("V")?, kind: .Paragraph }
+    s.apply([.CreateBlock { block, inside: [], at: time(2) }, .EditPage { page: page_id(4), edit: .Title(" "), at: time(2) }])?
+    assert s.pending_titles() == ["Página 2", "Sem título"]
+    s.apply([.RemovePage(page_id(4))])?
+    assert s.pending_titles() == ["Página 2", "Itens apagados"]
+    assert pending_text(["a", "b"]) == "Ainda não gravado: “a”, “b”."
+    assert pending_text(["a", "b", "c", "d", "e", "f", "g"]) == "Ainda não gravado: “a”, “b”, “c”, “d”, “e” e mais 2."
+}

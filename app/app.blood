@@ -1,9 +1,184 @@
 namespace app
 
-pub fn banner() -> str {
-    "${core.app_name()} 0.1.0\n"
+/// How often a save that failed is tried again.
+priv const RETRY_SECONDS: i64 = 30
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    OpenPage { page: core.PageId }
+    ToggleExpanded { page: core.PageId }
+    ToggleFavorite { page: core.PageId }
+    CreatePage
+    Back
+    Forward
+    Undo
+    Redo
+    Save
+    ChooseTheme { theme: ThemeChoice }
+    WindowChanged { focused: bool }
+    DismissNotice
+    OpenDatabase
+    Close
+    KeepOpen
+    CloseWithoutSaving
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(banner())?
+pub struct State {
+    pub session: Session
+    /// When there is one, `session` is empty and only the error shows.
+    pub open_error: Option<OpenError> = .None
+    pub navigation: Navigation = Navigation {}
+    pub expanded: Set<core.PageId> = Set.new()
+    /// The sidebar, computed from the workspace after each change.
+    pub tree: Vec<TreeRow> = []
+    pub favorites: Vec<core.PageId> = []
+    /// Where the choice of theme is kept, when there is a place for it.
+    pub preferences: Option<str> = .None
+    pub theme: ThemeChoice = .System
+    pub system_dark: bool = false
+    pub focused: bool = false
+    pub notice: Option<str> = .None
+    /// The user asked to close, and there are changes that can't be saved.
+    pub closing: bool = false
+}
+
+pub fn State.is_dark(s: State) -> bool {
+    match s.theme { .System => s.system_dark, .Light => false, .Dark => true }
+}
+
+/// Opens the database at `path` and, in it, the first favorite or the first page.
+pub fn State.open_database(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        s.session = Session.open(path)?
+        s.open_error = .None
+    } catch {
+        e => {
+            s.session = Session { path: path.clone() }
+            s.open_error = .Some(e)
+        }
+    }
+    s.navigation = Navigation {}
+    s.refresh_sidebar()
+    if !s.favorites.is_empty() { s.navigation.open(s.favorites[0]) }
+    else if !s.tree.is_empty() { s.navigation.open(s.tree[0].page) }
+    if s.session.backup_failure is .Some(reason) {
+        s.notice = .Some("O backup de hoje não foi feito: ${backup_failure_text(reason)}. O banco foi aberto mesmo assim.")
+    }
+}
+
+priv fn State.refresh_sidebar(mut s: State) {
+    s.tree = visible_tree(s.session.workspace, s.expanded)
+    s.favorites = favorite_pages(s.session.workspace)
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    match msg {
+        .OpenPage(page) => s.navigation.open(page)
+        .Back => s.navigation.go_back(s.session.workspace)
+        .Forward => s.navigation.go_forward(s.session.workspace)
+        .ToggleExpanded(page) => {
+            if !s.expanded.remove(page) { s.expanded.insert(page) }
+            s.refresh_sidebar()
+        }
+        .ToggleFavorite(_) | .CreatePage | .Undo | .Redo => {
+            let changed: Option<()> = try change_workspace(mut s, msg)
+            if changed.is_none() {
+                s.notice = .Some("Não foi possível fazer essa mudança. Nada foi alterado.")
+                return
+            }
+            if s.navigation.current is .Some(page) && !can_open(s.session.workspace, page) { s.navigation.current = .None }
+            s.refresh_sidebar()
+            s.session.save()
+        }
+        .Save => {
+            s.session.save()
+            if s.closing && s.session.pending.is_empty() { cmds.quit() }
+        }
+        .ChooseTheme(theme) => {
+            s.theme = theme
+            let saved = if s.preferences is .Some(path) { (try write_theme(path, theme)).is_ok() } else { false }
+            if !saved { s.notice = .Some("O tema mudou, mas a escolha não pôde ser gravada e vale só até fechar.") }
+        }
+        .WindowChanged(focused) => {
+            // The desktop doesn't tell when its theme changes, so it's read when the user comes back.
+            if focused && !s.focused { s.system_dark = system_is_dark() }
+            s.focused = focused
+        }
+        .DismissNotice => s.notice = .None
+        .OpenDatabase => {
+            let path = s.session.path.clone()
+            s.open_database(path)
+        }
+        .Close => {
+            s.session.save()
+            if s.session.pending.is_empty() { cmds.quit() } else { s.closing = true }
+        }
+        .KeepOpen => s.closing = false
+        .CloseWithoutSaving => cmds.quit()
+    }
+}
+
+priv fn change_workspace(mut s: State, msg: Msg) needs { std.sys.Clock, std.sys.Random } fails { core.Error, std.os.Errno } {
+    match msg {
+        .ToggleFavorite(page) => s.session.apply([toggle_favorite(s.session.workspace, page)?])?
+        .CreatePage => {
+            let last: Option<core.OrderKey> = .None
+            for p in s.session.workspace.pages.values_view() {
+                let order = Option.Some(p.order.clone())
+                if p.parent is .Root && order > last { last = move order }
+            }
+            let (id, now) = (core.PageId { uuid: std.Uuid.v7()? }, std.sys.Clock.wall())
+            s.session.apply([.CreatePage(core.Page {
+                id, parent: .Root, order: core.OrderKey.between(last, .None)?, created_at: now, edited_at: now
+            })])?
+            s.navigation.open(id)
+        }
+        .Undo => s.session.undo()?
+        .Redo => s.session.redo()?
+        _ => {}
+    }
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Blotion", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1100.0, 720.0), min: .Some(ui.app.Size.new(560.0, 360.0)) }
+        theme: if s.is_dark() { .Dark } else { .Light }
+    })
+    sh.on_close(.Close)
+    sh.on_change { info => .WindowChanged(info.focused) }
+    if s.session.save_error.is_some() { sh.every("save", std.time.seconds(RETRY_SECONDS), .Save) }
+}
+
+/// Opens the window on the database given in the command line, or on the user's own.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 1 || args.len() == 1 && args[0].starts_with("-") {
+            std.sys.Stdio.eprintln("Uso: blotion [arquivo do banco]")
+            return 2
+        }
+        let path = if args.len() == 1 { args[0].clone() } else {
+            let .Some(own) = default_database() else {
+                std.sys.Stdio.eprintln("Defina HOME ou XDG_DATA_HOME, ou informe o arquivo do banco.")
+                return 2
+            }
+            let folder = std.path.parent(own) ?? ""
+            if (try std.sys.Fs.make_dir_all(folder)).is_err() { std.sys.Stdio.eprintln("Não foi possível criar a pasta $folder.") }
+            own
+        }
+        let s = State { session: Session { path: path.clone() }, preferences: preferences_file(), system_dark: system_is_dark() }
+        if s.preferences is .Some(file) { s.theme = read_theme(file) }
+        s.open_database(path)
+        provide { ui.WindowHost } {
+            let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer runner.close()
+            while runner.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
+                if runner.has_open_error(ui.app.MAIN) {
+                    std.sys.Stdio.eprintln("Não foi possível abrir a janela.")
+                    return 2
+                }
+            }
+        }
+        0
+    }
 }

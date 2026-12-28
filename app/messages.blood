@@ -1,0 +1,52 @@
+namespace app
+
+pub fn backup_failure_text(reason: store.BackupFailure) -> str {
+    match reason {
+        .Disk => "o disco pode estar cheio ou a pasta sem permissão de escrita"
+        .Database => "o banco não pôde ser lido ou passa de 128 MiB"
+        .Integrity => "a cópia não passou na verificação"
+    }
+}
+
+/// A title and an explanation.
+pub fn open_error_text(error: OpenError) -> (str, str) {
+    match error {
+        .NoFolder(folder) => ("A pasta do banco não existe", "Crie a pasta $folder ou informe outro caminho.")
+        .Newer(version) => (
+            "Este banco é de uma versão mais nova do Blotion",
+            "Ele está na versão $version, que este aplicativo ainda não conhece. Atualize o Blotion para abri-lo."
+        )
+        .Damaged => (
+            "O banco está danificado",
+            "Parte dos dados não pôde ser lida. As cópias dos últimos dias ficam na pasta backups, ao lado do banco."
+        )
+        .NoBackup(reason) => (
+            "O banco precisa ser atualizado, mas o backup falhou",
+            "A atualização só começa depois de uma cópia de segurança: ${backup_failure_text(reason)}."
+        )
+        .Busy => ("O banco está em uso", "Outro programa está gravando nele. Feche o outro programa e tente de novo.")
+        .Unreadable => (
+            "Não foi possível abrir o banco",
+            "O arquivo pode estar danificado, não ser um banco do Blotion ou estar sem permissão de leitura e escrita. O disco também pode estar cheio."
+        )
+    }
+}
+
+pub fn save_error_text(error: SaveError) -> str {
+    match error {
+        .Missing => "O arquivo do banco não está mais onde foi aberto."
+        .Busy => "Outro programa está usando o banco."
+        .Incompatible => "O banco foi alterado por outra versão do Blotion."
+        .Disk => "O disco pode estar cheio ou o banco sem permissão de escrita."
+        .Refused => "O banco não aceitou as mudanças, o que indica uma falha do Blotion."
+    }
+}
+
+/// The first titles and how many more there are.
+pub fn pending_text(titles: [str]) -> str {
+    let shown = std.num.min(titles.len(), 5)
+    let names: Vec<str> = []
+    for i in 0..shown { names.push("“${titles[i]}”") }
+    let more = titles.len() - shown
+    "Ainda não gravado: ${std.text.join(names, ", ")}${if more > 0 { " e mais $more" } else { "" }}."
+}

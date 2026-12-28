@@ -32,7 +32,7 @@ test "a damaged record is an error that names its table" {
         let damage: Vec<(str, str)> = [
             ("page", "id = 'x' WHERE id = '$id'"), ("page", "order_key = 'a0' WHERE id = '$id'")
             ("page", "order_key = '' WHERE id = '$id'"), ("page", "order_key = 'ç' WHERE id = '$id'"), ("page", "font = 'comic' WHERE id = '$id'")
-            ("page", "width = '' WHERE id = '$id'"), ("page", "icon = '' WHERE id = '$id'"), ("page", "icon = '{}' WHERE id = '$id'")
+            ("page", "favorite_order = '' WHERE id = '$id'"), ("page", "width = '' WHERE id = '$id'"), ("page", "icon = '' WHERE id = '$id'"), ("page", "icon = '{}' WHERE id = '$id'")
             ("page", "icon = '\"emoji\"' WHERE id = '$id'"), ("page", "icon = '{\"emoji\":1}' WHERE id = '$id'")
             ("page", "icon = '{\"emoji\":\"a\"} {}' WHERE id = '$id'"), ("page", "cover = '../etc' WHERE id = '$id'")
             ("page", "parent_page_id = '1' WHERE id = '${uuid(1).text()}'"), ("page", "database_id = '1' WHERE id = '$id'")

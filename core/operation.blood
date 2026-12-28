@@ -7,6 +7,7 @@ pub enum PageEdit {
     Cover { cover: Option<AssetHash> }
     Font { font: Font }
     Width { width: Width }
+    Favorite { order: Option<OrderKey> }
 }
 
 @derive(Eq)

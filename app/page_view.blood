@@ -1,0 +1,19 @@
+namespace app
+
+priv const CONTENT_W: f32 = 720.0
+
+/// The page that is open, below the top bar. What the page holds goes under its title, in the same
+/// column.
+pub fn draw_page(page: core.Page, p: Palette, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(34.0, ui.FACE_BOLD) })
+    let hint = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets { left: 48.0, top: 56.0, right: 48.0, bottom: 96.0 } }) { mut v =>
+            v.col("content", ui.Box { max_w: CONTENT_W, gap: 16.0 }) { mut v =>
+                v.text("title", title_of(page), title)
+                v.describe_heading()
+                v.text("hint", "O conteúdo da página ainda não aparece nesta versão.", hint)
+            }
+        }
+    }
+}

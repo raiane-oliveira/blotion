@@ -1,0 +1,44 @@
+namespace app
+
+/// The page that is open, with those to go back and forward to.
+pub struct Navigation {
+    pub current: Option<core.PageId> = .None
+    priv back: Vec<core.PageId> = []
+    priv forward: Vec<core.PageId> = []
+}
+
+pub fn Navigation.open(mut n: Navigation, page: core.PageId) {
+    if n.current == .Some(page) { return }
+    if n.current is .Some(before) { n.back.push(before) }
+    n.current = .Some(page)
+    n.forward = []
+}
+
+pub fn Navigation.can_go_back(n: Navigation, w: core.Workspace) -> bool { next_open(n.back, n.current, w).is_some() }
+
+pub fn Navigation.can_go_forward(n: Navigation, w: core.Workspace) -> bool { next_open(n.forward, n.current, w).is_some() }
+
+/// Goes to the last page that is still there. Those skipped on the way stay in the history, since
+/// they can come back from the trash.
+pub fn Navigation.go_back(mut n: Navigation, w: core.Workspace) { travel(mut n.current, mut n.back, mut n.forward, w) }
+
+pub fn Navigation.go_forward(mut n: Navigation, w: core.Workspace) { travel(mut n.current, mut n.forward, mut n.back, w) }
+
+/// Whether the page exists and is out of the trash.
+pub fn can_open(w: core.Workspace, page: core.PageId) -> bool { w.pages.contains(page) && !w.in_trash(page) }
+
+priv fn next_open(pages: [core.PageId], current: Option<core.PageId>, w: core.Workspace) -> Option<u64> {
+    for i in 0..pages.len() {
+        let at = pages.len() - 1 - i
+        if current != .Some(pages[at]) && can_open(w, pages[at]) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn travel(mut current: Option<core.PageId>, mut from: Vec<core.PageId>, mut to: Vec<core.PageId>, w: core.Workspace) {
+    let .Some(at) = next_open(from, current, w) else { return }
+    if current is .Some(page) { to.push(page) }
+    for i in 0..from.len() - 1 - at { to.push(from[from.len() - 1 - i]) }
+    current = .Some(from[at])
+    from.truncate(at)
+}

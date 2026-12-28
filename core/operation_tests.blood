@@ -70,11 +70,12 @@ test "a page is created, edited, moved, deleted, restored and erased" {
     assert_applies(mut w, .EditPage { page: id, edit: .Cover(.Some(move cover)), at: time(7) })?
     assert_applies(mut w, .EditPage { page: id, edit: .Font(.Mono), at: time(8) })?
     assert_applies(mut w, .EditPage { page: id, edit: .Width(.Full), at: time(9) })?
+    assert_applies(mut w, .EditPage { page: id, edit: .Favorite(.Some(OrderKey.parse("C")?)), at: time(9) })?
     assert_applies(mut w, .MovePage { page: id, parent: .Page(page_id(3)), order: OrderKey.parse("K")? })?
     assert_applies(mut w, .DeletePage { page: id, at: time(10) })?
     let page = w.pages.get(id)?
     assert page.title == "Leituras" && page.font == .Mono && page.width == .Full
-    assert page.icon.is_some() && page.cover.is_some()
+    assert page.icon.is_some() && page.cover.is_some() && page.favorite == .Some(OrderKey.parse("C")?)
     assert page.parent == .Page(page_id(3)) && page.order.to_str() == "K"
     assert page.edited_at == time(9) && page.deleted_at == .Some(time(10))
     assert_applies(mut w, .RestorePage(id))?
@@ -460,11 +461,12 @@ priv fn random_operation(mut rng: std.rand.Rng, w: Workspace, at: std.time.Times
         0 | 1 | 34 | 35 => .CreatePage(Page { created_at: at, edited_at: at, ..new_page(rng.below(PAGES), random_parent(mut rng), order)? })
         2 => .RemovePage(page)
         3 => {
-            let edit: PageEdit = match rng.below(5) {
+            let edit: PageEdit = match rng.below(6) {
                 0 => .Title(random_text(mut rng).text)
                 1 => .Icon(if rng.below(2) == 0 { .None } else { .Some(.Emoji(if rng.below(2) == 0 { "🌱" } else { "" })) })
                 2 => .Cover(.None)
                 3 => .Font(.Serif)
+                4 => .Favorite(if rng.below(2) == 0 { .None } else { .Some(OrderKey.parse(order)?) })
                 _ => .Width(.Full)
             }
             .EditPage { page, edit: move edit, at }

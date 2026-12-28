@@ -1,0 +1,30 @@
+namespace app
+
+pub struct Palette {
+    pub page: ui.Color
+    pub sidebar: ui.Color
+    pub hover: ui.Color
+    pub selected: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    /// Behind a notice, and behind an error.
+    pub notice: ui.Color
+    pub error: ui.Color
+}
+
+pub fn Palette.of(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            page: rgb(0x191919), sidebar: rgb(0x202020), hover: rgb(0x2b2b2b), selected: rgb(0x333333), border: rgb(0x373737)
+            text: rgb(0xe3e2e0), muted: rgb(0xa5a4a0), notice: rgb(0x39301d), error: rgb(0x472a29)
+        }
+    } else {
+        Palette {
+            page: rgb(0xffffff), sidebar: rgb(0xf7f7f5), hover: rgb(0xededeb), selected: rgb(0xe4e4e1), border: rgb(0xdfdfdc)
+            text: rgb(0x37352f), muted: rgb(0x64635e), notice: rgb(0xfbf3db), error: rgb(0xfdebec)
+        }
+    }
+}
+
+priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }

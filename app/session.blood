@@ -1,0 +1,130 @@
+namespace app
+
+/// Why a database wasn't opened. Its file is as it was, or at least the user's data in it.
+@derive(Eq, Show)
+pub enum OpenError {
+    NoFolder { folder: str }
+    Newer { version: i64 }
+    Damaged
+    /// The database needs a migration, which only runs after a backup.
+    NoBackup { reason: store.BackupFailure }
+    Busy
+    /// SQLite gives the same answer for a file that isn't a database and for one it has no access to.
+    Unreadable
+}
+
+@derive(Copy, Eq, Show)
+pub enum SaveError {
+    /// The file isn't where it was opened.
+    Missing
+    Busy
+    /// Another version of the app changed the database.
+    Incompatible
+    Disk
+    /// The database is fine, but doesn't accept the data.
+    Refused
+}
+
+/// The user's data in memory, and what of it isn't on disk yet. Change it only with the functions of
+/// `Session`.
+pub struct Session {
+    pub path: str
+    pub workspace: core.Workspace = core.Workspace.new()
+    priv history: core.History = core.History.new()
+    /// In the order they were made. Only a confirmed save takes them out.
+    pub pending: Vec<core.Change> = []
+    /// Why the last save failed, while its changes are pending.
+    pub save_error: Option<SaveError> = .None
+    /// The database opened, but without today's backup.
+    pub backup_failure: Option<store.BackupFailure> = .None
+}
+
+/// Opens the database at `path`, or creates it when there is none.
+pub fn Session.open(path: str) -> Session needs { std.sys.Fs, std.sys.Clock } fails { OpenError } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() && !((try std.sys.Fs.exists(folder)) is .Ok(true)) { fail .NoFolder(folder) }
+    let session = Session { path: path.clone() }
+    try { store.prepare(path)? } catch {
+        // The copy that failed the check is identical to the database.
+        store.Error.BackupFailed(reason) => {
+            if reason == .Integrity { fail .Damaged }
+            session.backup_failure = .Some(reason)
+        }
+        store.Error.Newer(version) => fail .Newer(version)
+        sql.Error.Busy => fail .Busy
+        _ => fail .Unreadable
+    }
+    try {
+        provide { sql.sqlite.Open(path, .{}), store.Durable } { session.workspace = store.load()? }
+    } catch {
+        store.Error.NotPrepared => {
+            if session.backup_failure is .Some(reason) { fail .NoBackup(reason) }
+            fail .Unreadable
+        }
+        sql.Error.Busy => fail .Busy
+        sql.Error.Decode => fail .Damaged
+        sql.Error.Connection => fail .Unreadable
+        _ => fail .Damaged
+    }
+    session
+}
+
+/// Applies `operations` as one step, in memory.
+pub fn Session.apply(mut s: Session, move operations: Vec<core.Operation>) fails { core.Error } {
+    s.pending.append_move(s.history.apply(mut s.workspace, move operations)?)
+}
+
+pub fn Session.undo(mut s: Session) fails { core.Error } { s.pending.append_move(s.history.undo(mut s.workspace)?) }
+
+pub fn Session.redo(mut s: Session) fails { core.Error } { s.pending.append_move(s.history.redo(mut s.workspace)?) }
+
+/// Writes what is pending. After a failure it's all still pending, and saving again is safe.
+///
+/// Each save opens the database again, because a full disk can leave a connection that never works
+/// again, even after there is space.
+pub fn Session.save(mut s: Session) needs { std.sys.Fs, std.sys.Clock } {
+    if s.pending.is_empty() { return }
+    // Opening would create an empty database in the place of the one that is gone.
+    if (try std.sys.Fs.exists(s.path)) is .Ok(false) {
+        s.save_error = .Some(.Missing)
+        return
+    }
+    try {
+        provide { sql.sqlite.Open(s.path, .{}), store.Durable } { store.save(s.workspace, s.pending)? }
+        s.pending.clear()
+        s.save_error = .None
+    } catch {
+        store.Error.NotPrepared | store.Error.Newer(_) | store.Error.BackupFailed(_) | store.Error.Corrupt { .. } => s.save_error = .Some(.Incompatible)
+        sql.Error.Busy | sql.Error.Timeout => s.save_error = .Some(.Busy)
+        sql.Error.Connection | sql.Error.Transaction | sql.Error.Internal => s.save_error = .Some(.Disk)
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound
+            | sql.Error.Decode | sql.Error.MigrationMismatch { .. } | sql.Error.Usage => s.save_error = .Some(.Refused)
+    }
+}
+
+/// The titles of the pages with pending changes, once each.
+pub fn Session.pending_titles(s: Session) -> Vec<str> {
+    let pages: Set<core.PageId> = Set.new()
+    let erased = false
+    for change in s.pending {
+        for record in change.records {
+            if page_of(s.workspace, record) is .Some(page) { pages.insert(page) } else { erased = true }
+        }
+    }
+    let titles: Vec<str> = []
+    for page in pages.items_view() { if s.workspace.pages.get_view(page) is .Some(p) { titles.push(title_of(p)) } }
+    if erased { titles.push("Itens apagados") }
+    titles
+}
+
+/// The page where the user sees the record. `.None` when the record, or what holds it, was erased.
+priv fn page_of(w: core.Workspace, record: core.RecordId) -> Option<core.PageId> {
+    match record {
+        .Page(page) => if w.pages.contains(page) { .Some(page) } else { .None }
+        .Block(block) => .Some(w.blocks.get_view(block)?.page)
+        .Database(database) => .Some(w.databases.get_view(database)?.page)
+        .Property(property) => .Some(w.databases.get_view(w.properties.get_view(property)?.database)?.page)
+        .Value(cell) => if w.pages.contains(cell.row) { .Some(cell.row) } else { .None }
+        .View(view) => .Some(w.blocks.get_view(w.views.get_view(view)?.block)?.page)
+    }
+}

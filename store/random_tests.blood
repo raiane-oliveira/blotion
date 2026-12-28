@@ -30,10 +30,11 @@ priv fn random_operation(mut rng: std.rand.Rng, w: core.Workspace, kind: u64, at
     match kind {
         0 => .CreatePage(core.Page { id: page_id(new), parent, order: move place, title: "Página $new", created_at: at, edited_at: at })
         1 => .RemovePage(page)
-        2 => .EditPage { page, edit: match rng.below(4) {
+        2 => .EditPage { page, edit: match rng.below(5) {
             0 => .Title("título ${rng.below(100)}")
             1 => .Icon(.Some(.Emoji("🌱")))
             2 => .Cover(.None)
+            3 => .Favorite(if rng.below(3) == 0 { .None } else { .Some(place.clone()) })
             _ => .Font(FONTS[rng.below(3)])
         }, at }
         3 => .MovePage { page, parent: if w.pages.get(page)?.parent is .Database(d) { .Database(d) } else { parent }, order: move place }

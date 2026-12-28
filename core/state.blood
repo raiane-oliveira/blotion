@@ -98,6 +98,7 @@ pub fn Workspace.apply(mut w: Workspace, move operation: Operation) -> Operation
                 .Cover(cover) => .Cover(std.mem.replace(mut page.cover, move cover))
                 .Font(font) => .Font(std.mem.replace(mut page.font, font))
                 .Width(width) => .Width(std.mem.replace(mut page.width, width))
+                .Favorite(order) => .Favorite(std.mem.replace(mut page.favorite, move order))
             }
             page.check()?
             let edited_at = std.mem.replace(mut page.edited_at, at)

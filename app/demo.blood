@@ -1,0 +1,54 @@
+/// A database with invented pages, to try the app without the user's own data.
+namespace app.demo
+
+/// Each page, with how deep it is under the one before.
+priv const PAGES: [(u64, str); 17] = [
+    (0, "Estudos"), (1, "Programação"), (2, "Algoritmos"), (3, "Ordenação e busca"), (3, "Grafos"), (2, "Redes de computadores")
+    (1, "Idiomas"), (2, "Vocabulário de japonês"), (0, "Projetos"), (1, "Horta na varanda"), (1, "Reforma da estante")
+    (0, "Receitas"), (1, "Pão de fermentação natural"), (1, "Moqueca de banana-da-terra")
+    (0, "Uma página com um título bem comprido, para ver como ele é cortado na barra lateral"), (0, ""), (0, "Rascunho na lixeira")
+]
+
+/// Creates the database in the path given in the command line, which has to be free.
+pub fn main() -> u8 fails { core.Error, std.os.Errno, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("Uso: blood run app.demo.main -- <arquivo novo>")
+            return 2
+        }
+        if std.sys.Fs.exists(args[0])? {
+            std.sys.Stdio.eprintln("${args[0]} já existe.")
+            return 1
+        }
+        std.sys.Fs.make_dir_all(std.path.parent(args[0]) ?? "")?
+        let s = app.Session.open(args[0]) catch {
+            e => {
+                std.sys.Stdio.eprintln(app.open_error_text(e).0)
+                return 1
+            }
+        }
+        let now = std.sys.Clock.wall()
+        // The last page of each depth.
+        let above: Vec<core.PageId> = []
+        let order: Option<core.OrderKey> = .None
+        for (depth, title) in PAGES {
+            let key = core.OrderKey.between(order, .None)?
+            let id = core.PageId { uuid: std.Uuid.v7()? }
+            above.truncate(depth)
+            let parent: core.Parent = if depth == 0 { .Root } else { .Page(above[depth - 1]) }
+            above.push(id)
+            s.apply([.CreatePage(core.Page { id, parent, order: key.clone(), title: title.clone(), created_at: now, edited_at: now })])?
+            if title == "Programação" || title == "Receitas" { s.apply([app.toggle_favorite(s.workspace, id)?])? }
+            if title == "Rascunho na lixeira" { s.apply([.DeletePage { page: id, at: now }])? }
+            order = .Some(key)
+        }
+        s.save()
+        if s.save_error is .Some(e) {
+            std.sys.Stdio.eprintln(app.save_error_text(e))
+            return 1
+        }
+        std.sys.Stdio.eprintln("Criado: ${args[0]}")
+        0
+    }
+}

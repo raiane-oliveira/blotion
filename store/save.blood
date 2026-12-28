@@ -56,15 +56,18 @@ priv fn save_page(w: core.Workspace, id: core.PageId) needs { sql.Db } fails { s
     let icon = p.icon.clone().map() { move i => icon_json(i).encode() }
     let cover = p.cover.clone().map() { move c => c.to_str() }
     let deleted_at = p.deleted_at.map() { move at => at.ns }
+    let favorite_order = p.favorite.clone().map() { move o => o.to_str() }
     let _ = sql"""
-        INSERT INTO page(id, parent_page_id, database_id, order_key, title, icon, cover, font, width, created_at, edited_at, deleted_at)
+        INSERT INTO page(id, parent_page_id, database_id, order_key, title, icon, cover, font, width, created_at, edited_at, deleted_at,
+            favorite_order)
         VALUES(${id.uuid.text()}, $parent_page, $database, ${p.order.to_str()}, ${p.title}, $icon, $cover,
-            ${font_name(p.font)}, ${width_name(p.width)}, ${p.created_at.ns}, ${p.edited_at.ns}, $deleted_at)
+            ${font_name(p.font)}, ${width_name(p.width)}, ${p.created_at.ns}, ${p.edited_at.ns}, $deleted_at,
+            $favorite_order)
         ON CONFLICT(id) DO UPDATE SET
             parent_page_id = excluded.parent_page_id, database_id = excluded.database_id, order_key = excluded.order_key,
             title = excluded.title, icon = excluded.icon, cover = excluded.cover, font = excluded.font,
             width = excluded.width, created_at = excluded.created_at, edited_at = excluded.edited_at,
-            deleted_at = excluded.deleted_at
+            deleted_at = excluded.deleted_at, favorite_order = excluded.favorite_order
         """.exec()?
 }
 
