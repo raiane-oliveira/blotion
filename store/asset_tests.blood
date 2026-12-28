@@ -1,0 +1,102 @@
+namespace store
+
+priv const DB: str = "/data/blotion.db"
+priv const ABC_SHA256: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+priv fn add_abc() -> core.AssetHash needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error, core.Error } {
+    add_asset(DB, std.bytes.of_str("abc").view_of(), "text/plain", "abc.txt")?
+}
+
+/// Every record has its file, and every file with the name of a hash is whole.
+priv fn check_assets() needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error } {
+    let path = "/data/assets/$ABC_SHA256"
+    let stored = std.sys.Fs.exists(path)?
+    if stored { assert std.sys.Fs.read_text(path)? == "abc" }
+    if sql"SELECT count(*) FROM asset".scalar<i64>()? > 0 { assert stored }
+}
+
+test "a file is kept once, under the hash of its content" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            prepare(DB)?
+            provide { sql.sqlite.Open(DB, .{}), Durable } {
+                let hash = add_abc()?
+                assert hash.to_str() == ABC_SHA256
+                assert asset_path(DB, hash) == "/data/assets/$ABC_SHA256"
+                assert std.sys.Fs.read_text(asset_path(DB, hash))? == "abc"
+
+                // A marker in the file shows that the second call doesn't write it again.
+                std.sys.write_text(asset_path(DB, hash), "marker")?
+                assert add_asset(DB, std.bytes.of_str("abc").view_of(), "image/png", "other.png")? == hash
+                assert std.sys.Fs.read_text(asset_path(DB, hash))? == "marker"
+                assert std.sys.Fs.list("/data/assets")?.len() == 1
+                assert sql"SELECT kind || ' ' || name FROM asset".scalar<str>()? == "text/plain abc.txt"
+            }
+        }
+    }
+}
+
+test "whatever disk operation fails, no record lacks its file, and trying again works" {
+    provide { std.sys.Clock.Fixed } {
+        for kind in 0..5 {
+            let enough: u64 = if kind == 1 || kind == 2 { 10 } else { 1 }
+            let successes: u64 = 0
+            loop (n: u64 = 1) {
+                let failed = provide { bsqlite.TraceDisk } {
+                    provide { std.sys.SimFs } {
+                        prepare(DB)?
+                        provide { sql.sqlite.Open(DB, .{}), Durable } {
+                            std.sim.Disk.faults(fault(kind, n))
+                            let done: Option<core.AssetHash> = try add_abc()
+                            let failed = done.is_none()
+                            std.sim.Disk.faults(fault(kind, 0))
+                            check_assets()?
+                            let _ = add_abc()?
+                            check_assets()?
+                            assert sql"SELECT count(*) FROM asset".scalar<i64>()? == 1
+                            failed
+                        }
+                    }
+                }
+                // Some operations can fail without failing the call, so one success isn't the end.
+                successes = if failed { 0 } else { successes + 1 }
+                if successes == enough { break }
+                // Disk space is a limit, not a count: a few steps cover it.
+                continue(if kind == 4 { n * 2 } else { n + 1 })
+            }
+        }
+    }
+}
+
+test "a power loss at any point leaves no record without its file" {
+    provide { std.sys.Clock.Fixed } {
+        for before in [true, false] {
+            loop (at: u64 = 1) {
+                let fired = provide { bsqlite.TraceDisk } {
+                    provide { std.sys.SimFs } {
+                        prepare(DB)?
+                        provide { sql.sqlite.Open(DB, .{}), Durable } {
+                            // Armed with the session open, so every cut lands in `add_asset` or later.
+                            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: before })?
+                            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: at, before: before })?
+                            let _: Option<core.AssetHash> = try add_abc()
+                        }
+                        let .Cut { hit: fired, .. } = std.sim.Disk.run(.CutState)? else { assert false; return }
+                        let _ = std.sim.Disk.run(.CutCrash(at))?
+                        provide { sql.sqlite.Open(DB, .{}), Durable } {
+                            check_assets()?
+                            let _ = add_abc()?
+                            check_assets()?
+                        }
+                        fired
+                    }
+                }
+                if !fired {
+                    assert at > 1
+                    break
+                }
+                continue(at + 1)
+            }
+        }
+    }
+}

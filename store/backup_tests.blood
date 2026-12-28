@@ -1,0 +1,333 @@
+namespace store
+
+priv const BACKUPS: str = "/data/backups"
+
+priv fn fault(kind: u64, n: u64) -> std.sim.SimFsFaults {
+    match kind {
+        0 => std.sim.SimFsFaults { eio_at: n, space: 0 }
+        1 => std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: n }
+        2 => std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: n }
+        3 => std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: n }
+        // Room for `n` KiB in all the files.
+        _ => std.sim.SimFsFaults { eio_at: 0, space: n * 1024 }
+    }
+}
+
+priv fn newer_steps() -> Vec<sql.Migration> {
+    let steps = migrations()
+    steps.push(sql.Migration {
+        version: latest_version() + 1,
+        name: "add_extra",
+        up: "CREATE TABLE extra(id INTEGER PRIMARY KEY); UPDATE page SET title = 'migrated';",
+    })
+    steps
+}
+
+/// Room to open the database again, but not to copy it.
+priv fn nearly_full_disk() -> std.sim.SimFsFaults needs { std.sys.Fs } fails { std.sys.IoError } {
+    let used = std.sys.Fs.read(DB)?.len()
+    for name in backups()? { used += std.sys.Fs.read("$BACKUPS/$name")?.len() }
+    std.sim.SimFsFaults { eio_at: 0, space: used + 65_536 }
+}
+
+/// A database at the current schema, with one page called `original`.
+priv fn create_database() needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+    prepare(DB)?
+    provide { sql.sqlite.Open(DB, .{}), Durable } { add_page(PAGE, "original", "")? }
+}
+
+priv fn backups() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(BACKUPS)? { return [] }
+    let names = [e.name.clone() for e in std.sys.Fs.list(BACKUPS)?]
+    names.sort()
+    names
+}
+
+/// The file of a database made by `create_database`, to set up many disks without migrating again.
+priv fn database_image() -> Vec<u8> needs { std.sys.Clock } fails { std.sys.IoError, Error, sql.Error } {
+    provide { bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            std.sys.Fs.read(DB)?
+        }
+    }
+}
+
+/// The title of the only page in the database at `path`, which has to pass `integrity_check`.
+priv fn title_in(path: str) -> str needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    check_integrity(path)?
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT title FROM page")?
+    assert rows.len() == 1
+    rows.rows[0].vals[0].as_str() ?? ""
+}
+
+priv fn next_day() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.seconds(86_400))
+}
+
+test "a new database has nothing to back up" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            prepare(DB)?
+            assert backups()? == []
+        }
+    }
+}
+
+test "the backup has what is only in the WAL, and leaves the database and the WAL as they were" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let dir = std.r#test.TempDir.with_prefix("blotion-store-")?
+            defer { let _ = try std.r#test.TempDir.close(move dir) }
+            let path = dir.join("blotion.db")?
+            prepare(path)?
+            let crashed = dir.join("crashed")?
+            std.sys.Fs.make_dir_all(crashed)?
+            let copy = std.path.join(crashed, "blotion.db")
+            provide { sql.sqlite.Open(path, .{}), Durable } {
+                add_page(PAGE, "only in the WAL", "")?
+                // Copied while open, as a crash leaves them.
+                std.sys.Fs.write(copy, std.sys.Fs.read(path)?)?
+                std.sys.Fs.write("$copy-wal", std.sys.Fs.read("$path-wal")?)?
+            }
+            let database = std.sys.Fs.read(copy)?
+            let wal = std.sys.Fs.read("$copy-wal")?
+            assert !wal.is_empty()
+
+            back_up(copy, latest_version(), false)?
+
+            assert std.sys.Fs.read(copy)? == database
+            assert std.sys.Fs.read("$copy-wal")? == wal
+            let kept = std.path.join(std.path.join(crashed, "backups"), "blotion.db.1970-01-01.bak")
+            assert title_in(kept)? == "only in the WAL"
+            assert std.sys.Fs.list(std.path.join(crashed, "backups"))?.len() == 1
+        }
+    }
+}
+
+test "a migration is preceded by a backup of the data before it, even with one of the same day" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            prepare(DB)?
+            provide { sql.sqlite.Open(DB, .{}), Durable } {
+                let _ = sql"UPDATE page SET title = 'edited'".exec()?
+            }
+            prepare_with(DB, newer_steps())?
+            let before = "blotion.db.1970-01-01.v${latest_version()}.bak"
+            assert backups()? == ["blotion.db.1970-01-01.bak", before.clone()]
+            assert title_in("$BACKUPS/blotion.db.1970-01-01.bak")? == "original"
+            assert title_in("$BACKUPS/$before")? == "edited"
+            assert title_in(DB)? == "migrated"
+        }
+    }
+}
+
+test "a database that fails the integrity check is neither backed up nor migrated" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            // Zeroes the type byte of the last page, which is a B-tree.
+            let image = std.sys.Fs.read(DB)?
+            image[image.len() - 4096] = 0
+            std.sys.Fs.write(DB, image)?
+
+            let refused = try { prepare_with(DB, newer_steps())?; false } catch {
+                Error.BackupFailed(reason) => reason == .Integrity
+                _ => ?
+            }
+            assert refused
+            assert file_version(DB)? == latest_version()
+            assert backups()? == []
+        }
+    }
+}
+
+test "a full disk refuses the migration, and the session says it is still pending" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            std.sim.Disk.faults(nearly_full_disk()?)
+            let refused = try { prepare_with(DB, newer_steps())?; false } catch {
+                Error.BackupFailed(reason) => reason == .Disk
+                _ => ?
+            }
+            assert refused
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert file_version(DB)? == latest_version()
+            assert backups()? == []
+        }
+    }
+}
+
+test "whatever disk operation fails, a migrated database has a whole backup, and trying again works" {
+    provide { std.sys.Clock.Fixed } {
+        let image = database_image()?
+        for kind in 0..5 {
+            // Some reads and metadata operations can fail without failing `prepare`, so for those
+            // only a long run of successes shows that there are no more operations.
+            let enough: u64 = if kind == 1 || kind == 2 { 30 } else { 1 }
+            let successes: u64 = 0
+            loop (n: u64 = 1) {
+                let failed = provide { bsqlite.TraceDisk } {
+                    provide { std.sys.SimFs } {
+                        std.sys.Fs.make_dir_all("/data")?
+                        std.sys.Fs.write(DB, image)?
+                        let before = "$BACKUPS/blotion.db.1970-01-01.v${latest_version()}.bak"
+                        std.sim.Disk.faults(fault(kind, n))
+                        let done: Option<()> = try prepare_with(DB, newer_steps())
+                        std.sim.Disk.faults(fault(kind, 0))
+
+                        if file_version(DB)? > latest_version() { assert title_in(before)? == "original" }
+                        for name in backups()? {
+                            if name.ends_with(".bak") { assert title_in("$BACKUPS/$name")? == "original" }
+                        }
+                        prepare_with(DB, newer_steps())?
+                        assert title_in(DB)? == "migrated"
+                        done.is_none()
+                    }
+                }
+                successes = if failed { 0 } else { successes + 1 }
+                if successes == enough { break }
+                // Writes and syncs end before 40. Reads and metadata go on for hundreds of
+                // operations, sampled from there on to keep the test short.
+                continue(if kind == 4 { n * 2 } else if n < 40 { n + 1 } else { n + 3 })
+            }
+        }
+    }
+}
+
+test "a disk error while removing old backups leaves the new one and the last seven days" {
+    provide { std.sys.Clock.Fixed } {
+        let image = database_image()?
+        for kind in 0..4 {
+            let enough: u64 = if kind == 1 || kind == 2 { 30 } else { 1 }
+            let successes: u64 = 0
+            loop (n: u64 = 1) {
+                let failed = provide { bsqlite.TraceDisk } {
+                    provide { std.sys.SimFs } {
+                        std.sys.Fs.make_dir_all(BACKUPS)?
+                        std.sys.Fs.write(DB, image)?
+                        for day in 1..=7 { std.sys.write_text("$BACKUPS/blotion.db.1969-12-0$day.bak", "")? }
+                        std.sim.Disk.faults(fault(kind, n))
+                        let done: Option<()> = try prepare(DB)
+                        std.sim.Disk.faults(fault(kind, 0))
+
+                        let names = backups()?
+                        for day in 2..=7 { assert names.contains("blotion.db.1969-12-0$day.bak") }
+                        // The oldest goes only once the new one is in place.
+                        if !names.contains("blotion.db.1969-12-01.bak") {
+                            assert title_in("$BACKUPS/blotion.db.1970-01-01.bak")? == "original"
+                        }
+                        done.is_none()
+                    }
+                }
+                successes = if failed { 0 } else { successes + 1 }
+                if successes == enough { break }
+                continue(n + 1)
+            }
+        }
+    }
+}
+
+test "a power loss at any point of a migration leaves a whole backup of a migrated database" {
+    provide { std.sys.Clock.Fixed } {
+        let image = database_image()?
+        for before in [true, false] {
+            loop (at: u64 = 1) {
+                let fired = provide { bsqlite.TraceDisk } {
+                    provide { std.sys.SimFs } {
+                        std.sys.Fs.make_dir_all("/data")?
+                        std.sys.Fs.write(DB, image)?
+                        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: before })?
+                        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: at, before: before })?
+                        let _: Option<()> = try prepare_with(DB, newer_steps())
+                        let .Cut { hit: fired, .. } = std.sim.Disk.run(.CutState)? else { assert false; return }
+                        let _ = std.sim.Disk.run(.CutCrash(at))?
+
+                        let kept = "$BACKUPS/blotion.db.1970-01-01.v${latest_version()}.bak"
+                        if file_version(DB)? > latest_version() { assert title_in(kept)? == "original" }
+                        for name in backups()? {
+                            if name.ends_with(".bak") { assert title_in("$BACKUPS/$name")? == "original" }
+                        }
+                        prepare_with(DB, newer_steps())?
+                        assert title_in(DB)? == "migrated"
+                        fired
+                    }
+                }
+                if !fired {
+                    assert at > 1
+                    break
+                }
+                continue(at + 1)
+            }
+        }
+    }
+}
+
+test "one backup a day, and only the last seven days with one are kept" {
+    provide { std.sys.Clock.Test, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            for _ in 0..10 { prepare(DB)? }
+            assert backups()? == ["blotion.db.1970-01-01.bak"]
+
+            // Named like a backup, but not by this database, so none of them may go.
+            let others = [
+                "blotion.db.1969-01-01.bak.old",
+                "blotion.db.1969-02-30.bak",
+                "blotion.db.1969-01-01.v.bak",
+                "blotion.db.1969-01-01.x1.bak",
+                "blotion.db.1969-01-01.v1.v1.bak",
+                "old-blotion.db.1969-01-01.bak",
+                "other.db.1969-01-01.bak",
+                "notes.txt",
+            ]
+            for name in others { std.sys.write_text("$BACKUPS/$name", "mine")? }
+            std.sys.Fs.make_dir_all("$BACKUPS/blotion.db.1969-03-01.bak")?
+            // A clock that was ahead left this one.
+            std.sys.write_text("$BACKUPS/blotion.db.2999-01-01.bak", "")?
+            std.sys.write_text("$BACKUPS/blotion.db.1969-12-31.v1.bak", "")?
+
+            for _ in 0..9 {
+                next_day()
+                prepare(DB)?
+                prepare(DB)?
+            }
+
+            let expected = [name.clone() for name in others]
+            expected.push("blotion.db.1969-03-01.bak")
+            expected.push("blotion.db.2999-01-01.bak")
+            for day in 4..=10 {
+                expected.push("blotion.db.1970-01-${if day < 10 { "0" } else { "" }}$day.bak")
+            }
+            expected.sort()
+            assert backups()? == expected
+            for name in others { assert std.sys.Fs.read_text("$BACKUPS/$name")? == "mine" }
+        }
+    }
+}
+
+test "old backups stay when the new one fails" {
+    provide { std.sys.Clock.Test, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            create_database()?
+            for _ in 0..7 {
+                prepare(DB)?
+                next_day()
+            }
+            let kept = backups()?
+            assert kept.len() == 7
+            std.sim.Disk.faults(nearly_full_disk()?)
+            let refused = try { prepare(DB)?; false } catch {
+                Error.BackupFailed(reason) => reason == .Disk
+                _ => ?
+            }
+            assert refused
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert backups()? == kept
+        }
+    }
+}

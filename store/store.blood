@@ -6,16 +6,27 @@ pub enum Error {
     Newer { version: i64 }
     /// The database isn't at the current schema: `prepare` has to run first.
     NotPrepared
+    /// The database has no new backup, so nothing was migrated.
+    BackupFailed { reason: BackupFailure }
 }
 
 /// Creates the database at `path`, or brings it to the current schema. Each migration is one
 /// transaction, so a failure leaves the database at the last version that was complete.
+///
+/// An existing database is backed up first. After `BackupFailed`, a session still opens if no
+/// migration was pending, and is refused with `NotPrepared` otherwise.
 pub fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+    prepare_with(path, migrations())?
+}
+
+priv fn prepare_with(path: str, steps: Vec<sql.Migration>) needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+    let latest = steps[steps.len() - 1].version
     let version = file_version(path)?
-    if version > latest_version() { fail .Newer(version) }
+    if version > latest { fail .Newer(version) }
+    if version > 0 { back_up(path, version, version < latest)? }
     provide { sql.sqlite.Open(path, .{}) } {
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
-        let _ = sql.migrate(migrations())?
+        let _ = sql.migrate(steps)?
     }
 }
 

@@ -1,0 +1,11 @@
+namespace store
+
+/// The directory of the database, where its files are kept too. Empty for the current one.
+priv fn parent_dir(path: str) -> str {
+    std.path.parent(path) ?? ""
+}
+
+/// Without this, a power loss can undo the creation or renaming of a file in `dir`.
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
