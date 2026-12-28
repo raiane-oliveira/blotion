@@ -1,0 +1,5 @@
+namespace core
+
+pub fn app_name() -> str {
+    "Blotion"
+}

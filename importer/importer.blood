@@ -1,0 +1,5 @@
+namespace importer
+
+pub fn label() -> str {
+    "${core.app_name()} importer"
+}
