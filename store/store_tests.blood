@@ -1,5 +1,271 @@
 namespace store
 
-test "label names the store package" {
-    assert label() == "Blotion store"
+priv const PAGE: str = "00000000-0000-7000-8000-000000000001"
+priv const OTHER: str = "00000000-0000-7000-8000-000000000002"
+priv const ABSENT: str = "00000000-0000-7000-8000-000000000009"
+
+priv fn add_page(id: str, title: str, body: str) needs { sql.Db } fails { sql.Error } {
+    let key = sql"""
+        INSERT INTO page(id, order_key, title, font, width, created_at, edited_at)
+        VALUES($id, 'V', $title, 'sans', 'normal', 0, 0) RETURNING key
+        """.returning_one<Key>()?.key
+    let _ = sql"INSERT INTO page_fts(rowid, title, body) VALUES($key, $title, $body)".exec()?
+}
+
+/// Gives the `synchronous` that the transaction ran with.
+priv fn add_page_in_tx(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let tx_id = tx.id()
+        provide { sql.InTx(tx_id) } { add_page(id, "", "")? }
+        tx.scalar<i64>(sql"PRAGMA synchronous")?
+    })?
+}
+
+/// Writes the block before the page it needs, when there is one.
+priv fn add_block_in_tx(id: str, page: str, with_page: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO block VALUES($id, $page, NULL, 'V', 'paragraph', '', '[]', '{}')")?
+        let tx_id = tx.id()
+        if with_page { provide { sql.InTx(tx_id) } { add_page(page, "", "")? } }
+    })?
+}
+
+@derive(Copy, sql.Row)
+priv struct Key { key: i64 }
+
+priv fn page_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM page".scalar<i64>()?
+}
+
+/// The names and contents of the files in `dir`.
+priv fn files(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    names.sort()
+    [(name.clone(), std.sys.Fs.read(std.path.join(dir, name))?) for name in names]
+}
+
+test "prepare creates the schema, and running it again keeps the data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blotion-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("blotion.db")?
+        prepare(path)?
+        provide { sql.sqlite.Open(path, .{}), Durable } { add_page(PAGE, "Ação", "")? }
+        prepare(path)?
+        provide { sql.sqlite.Open(path, .{}), Durable } {
+            for table in ["page", "block", "database", "property", "value", "relation", "view", "asset", "page_fts"] {
+                assert sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = $table".scalar<i64>()? == 1
+            }
+            assert page_count()? == 1
+            assert sql.sqlite.Sqlite.pragma_str("integrity_check")? == "ok"
+        }
+    }
+}
+
+test "a migration that fails midway leaves the database at the version before it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blotion-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("blotion.db")?
+        prepare(path)?
+        let steps = migrations()
+        steps.push(sql.Migration {
+            version: latest_version() + 1,
+            name: "broken",
+            up: """
+                CREATE TABLE extra(id INTEGER PRIMARY KEY);
+                UPDATE page SET title = 'changed';
+                INSERT INTO absent VALUES(1);
+                """,
+        })
+        provide { sql.sqlite.Open(path, .{}), Durable } {
+            add_page(PAGE, "original", "")?
+            assert (try sql.migrate(steps)).is_err()
+        }
+        assert file_version(path)? == latest_version()
+        prepare(path)?
+        provide { sql.sqlite.Open(path, .{}), Durable } {
+            assert sql"SELECT title FROM page".scalar<str>()? == "original"
+            assert sql"SELECT count(*) FROM sqlite_schema WHERE name = 'extra'".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "a database from a newer version is refused and no byte of it changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blotion-store-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("blotion.db")?
+        let newer = latest_version() + 1
+        prepare(path)?
+        let crashed = dir.join("crashed")?
+        std.sys.Fs.make_dir_all(crashed)?
+        let crashed_path = std.path.join(crashed, "blotion.db")
+        provide { sql.sqlite.Open(path, .{}), Durable } {
+            let _ = sql"INSERT INTO schema_migrations VALUES($newer, 'future', '')".exec()?
+            // Copied while open, as a crash leaves them: the new version is only in the WAL.
+            std.sys.Fs.write(crashed_path, std.sys.Fs.read(path)?)?
+            std.sys.Fs.write("$crashed_path-wal", std.sys.Fs.read("$path-wal")?)?
+        }
+        let closed = dir.join("closed")?
+        std.sys.Fs.make_dir_all(closed)?
+        std.sys.Fs.write(std.path.join(closed, "blotion.db"), std.sys.Fs.read(path)?)?
+
+        for copy in [crashed, closed] {
+            let before = files(copy)?
+            let refused = try { prepare(std.path.join(copy, "blotion.db"))?; false } catch {
+                Error.Newer(version) => version == newer
+                _ => ?
+            }
+            assert refused
+            assert files(copy)? == before
+        }
+    }
+}
+
+test "a session on a database that isn't at the current schema is refused" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            let refused = try { provide { sql.sqlite.Open("/blotion.db", .{}), Durable } { false } } catch {
+                Error.NotPrepared => true
+                _ => ?
+            }
+            assert refused
+            prepare("/blotion.db")?
+            provide { sql.sqlite.Open("/blotion.db", .{}) } {
+                let _ = sql"INSERT INTO schema_migrations VALUES(${latest_version() + 1}, 'future', '')".exec()?
+            }
+            let refused = try { provide { sql.sqlite.Open("/blotion.db", .{}), Durable } { false } } catch {
+                Error.NotPrepared => true
+                _ => ?
+            }
+            assert refused
+        }
+    }
+}
+
+test "whatever disk operation fails, the next write is whole and uses FULL" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            prepare("/blotion.db")?
+            provide { sql.sqlite.Open("/blotion.db", .{}), Durable } {
+                let failures: u64 = 0
+                let replaced: u64 = 0
+                loop (n: u64 = 1) {
+                    let before = page_count()?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+                    let failed = (try add_page_in_tx("first-$n")).is_err()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 { replaced += 1 }
+
+                    assert add_page_in_tx("second-$n")? == 2
+                    let after = page_count()?
+                    assert sql"SELECT count(*) FROM page_fts".scalar<i64>()? == after
+                    if !failed {
+                        assert after == before + 2
+                        break
+                    }
+                    failures += 1
+                    // A commit that reports an error may have reached the disk.
+                    assert after == before + 1 || after == before + 2
+                    continue(n + 1)
+                }
+                assert failures > 0
+                assert replaced > 0
+            }
+        }
+    }
+}
+
+test "a write outside a transaction uses FULL too, after a disk error" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            prepare("/blotion.db")?
+            provide { sql.sqlite.Open("/blotion.db", .{}), Durable } {
+                let insert = "INSERT INTO asset VALUES('a', 'image/png', 'a.png')"
+                for way in 0..4 {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+                    assert (try sql.exec(insert, [])).is_err()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+                    match way {
+                        0 => { let _ = sql.exec(insert, [])? }
+                        1 => { let _ = sql.query_as<Key>("$insert RETURNING 1 AS key", [])? }
+                        2 => sql.exec_script(insert)?
+                        _ => {
+                            let batch = sql.batch()
+                            let _ = batch.exec(sql"INSERT INTO asset VALUES('a', 'image/png', 'a.png')")
+                            let _ = sql.Batch.run(move batch)?
+                        }
+                    }
+                    assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+                    let _ = sql.exec("DELETE FROM asset", [])?
+                }
+            }
+        }
+    }
+}
+
+test "a disk error while creating the database doesn't stop the next attempt" {
+    provide { std.sys.Clock.Fixed } {
+        loop (n: u64 = 1) {
+            let failed = provide { bsqlite.TraceDisk } {
+                provide { std.sys.SimFs } {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+                    let done: Option<()> = try prepare("/blotion.db")
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    prepare("/blotion.db")?
+                    provide { sql.sqlite.Open("/blotion.db", .{}), Durable } { assert page_count()? == 0 }
+                    done.is_none()
+                }
+            }
+            if !failed {
+                assert n > 1
+                break
+            }
+            continue(n + 1)
+        }
+    }
+}
+
+test "references are checked at commit, so the order of the writes is free" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        add_block_in_tx("b", PAGE, true)?
+        assert (try add_block_in_tx("c", ABSENT, false)) is .Err(.ForeignKeyViolation)
+        assert (try sql"DELETE FROM page".exec()) is .Err(.ForeignKeyViolation)
+        assert sql"SELECT id FROM block".scalar<str>()? == "b"
+        let _ = sql"UPDATE page SET deleted_at = 1".exec()?
+        assert page_count()? == 1
+    }
+}
+
+test "SQLite orders the keys as core does" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let texts = ["a", "Z", "0001", "Zz", "z", "9", "V", "VV", "A1"]
+        for text in texts {
+            let _ = sql"""
+                INSERT INTO page(id, order_key, title, font, width, created_at, edited_at)
+                VALUES($text, $text, '', 'sans', 'normal', 0, 0)
+                """.exec()?
+        }
+        let keys = [core.OrderKey.parse(text)? for text in texts]
+        keys.sort()
+        assert sql.column<str>(sql"SELECT order_key FROM page ORDER BY order_key")? == [key.to_str() for key in keys]
+    }
+}
+
+test "search ignores accents and case, takes any text and skips the trash" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        add_page(PAGE, "Ação rápida", "Coração e C++")?
+        add_page(OTHER, "Plain notes", "nothing special")?
+        let page = core.PageId { uuid: std.Uuid.parse(PAGE)? }
+        for text in ["acao", "ação", "AÇÃO", "aca", "coracao rapida", "c++", "\"acao\""] {
+            assert search(text)? == [page]
+        }
+        for text in ["", "  ", "acao plain", "acao OR plain", "xyz"] {
+            assert search(text)? == []
+        }
+        let _ = sql"UPDATE page SET deleted_at = 1 WHERE id = $PAGE".exec()?
+        assert search("acao")? == []
+    }
 }
