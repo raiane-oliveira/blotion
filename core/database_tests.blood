@@ -1,0 +1,477 @@
+namespace core
+
+priv fn database_id(n: u64) -> DatabaseId { DatabaseId { uuid: std.Uuid.v7_from(n, 0, 0) } }
+priv fn property_id(n: u64) -> PropertyId { PropertyId { uuid: std.Uuid.v7_from(n, 0, 0) } }
+priv fn choice_id(n: u64) -> ChoiceId { ChoiceId { uuid: std.Uuid.v7_from(n, 0, 0) } }
+priv fn view_id(n: u64) -> ViewId { ViewId { uuid: std.Uuid.v7_from(n, 0, 0) } }
+priv fn cell(row: u64, property: u64) -> Cell { Cell { row: page_id(row), property: property_id(property) } }
+priv fn choices(ids: [u64]) -> Vec<Choice> { [Choice { id: choice_id(n), name: "Opção $n" } for n in ids] }
+priv fn pages(ids: [u64]) -> Value { .Relation([page_id(n) for n in ids]) }
+
+priv fn new_property(n: u64, database: u64, order: str, move kind: PropertyKind) -> Property fails { Error } {
+    Property { id: property_id(n), database: database_id(database), order: OrderKey.parse(order)?, name: "Propriedade $n", kind: move kind }
+}
+
+priv fn new_view(n: u64, database: u64, block: u64, order: str) -> View fails { Error } {
+    View { id: view_id(n), database: database_id(database), block: block_id(block), order: OrderKey.parse(order)? }
+}
+
+priv fn add_property(mut w: Workspace, move property: Property) fails { Error } {
+    let _ = w.apply(.CreateProperty { property: move property, pair: .None })?
+}
+
+priv fn set(row: u64, property: u64, move value: Option<Value>) -> Operation {
+    .SetValue { cell: cell(row, property), value: move value, at: time(9) }
+}
+
+priv fn relation(database: u64, single: bool, pair: Option<u64>) -> PropertyKind {
+    .Relation { database: database_id(database), single, pair: if pair is .Some(n) { .Some(property_id(n)) } else { .None } }
+}
+
+priv fn listed(w: Workspace, row: u64, property: u64) -> Vec<PageId> { related_pages(w.values.get_cloned(cell(row, property))) }
+
+/// Page 1 holds database 1, shown by block 1, with the rows 11, 12 and 13, and database 2, with the
+/// rows 21 and 22. Database 1 has the title 1, the text 2, the options 3 (select), 4 (multi-select)
+/// and 5 (status), the parent row 6 with its other side 7, and the relation 8 to database 2, whose
+/// other side is 21. Database 2 has the title 20. View 1 shows database 1.
+priv fn library() -> Workspace fails { Error } {
+    let w = Workspace.new()
+    w.apply(.CreatePage(new_page(1, .Root, "A")?))?
+    for n in 1..=2 {
+        w.apply(.CreateDatabase {
+            database: Database { id: database_id(n), page: page_id(1), title: "Base $n" }
+            title: new_property(if n == 1 { 1 } else { 20 }, n, "A", .Title)?
+        })?
+    }
+    add_property(mut w, new_property(2, 1, "B", .Text)?)?
+    add_property(mut w, new_property(3, 1, "C", .Select(choices([1, 2])))?)?
+    add_property(mut w, new_property(4, 1, "D", .MultiSelect(choices([3, 4])))?)?
+    add_property(mut w, new_property(5, 1, "E", .Status { todo: choices([5]), doing: choices([6]), done: choices([7]) })?)?
+    w.apply(.CreateProperty {
+        property: new_property(6, 1, "F", relation(1, true, .Some(7)))?
+        pair: .Some(new_property(7, 1, "G", relation(1, false, .Some(6)))?)
+    })?
+    w.apply(.CreateProperty {
+        property: new_property(8, 1, "H", relation(2, false, .Some(21)))?
+        pair: .Some(new_property(21, 2, "B", relation(1, false, .Some(8)))?)
+    })?
+    for (row, database, order) in [(11u64, 1u64, "A"), (12, 1, "B"), (13, 1, "C"), (21, 2, "A"), (22, 2, "B")] {
+        w.apply(.CreatePage(new_page(row, .Database(database_id(database)), order)?))?
+    }
+    w.apply(.CreateBlock {
+        block: new_block(1, 1, .None, "A", .Database { database: database_id(1), full_page: false })?
+        inside: []
+        at: time(2)
+    })?
+    w.apply(.CreateView(new_view(1, 1, 1, "A")?))?
+    w
+}
+
+test "databases, properties and views are created, edited, reordered and deleted" {
+    let w = library()?
+    assert_applies(mut w, .CreateDatabase {
+        database: Database { id: database_id(3), page: page_id(1) }
+        title: new_property(30, 3, "A", .Title)?
+    })?
+    assert_applies(mut w, .EditDatabase(Database { id: database_id(3), page: page_id(1), title: "Cursos", icon: .Some(.Emoji("📚")) }))?
+    assert_applies(mut w, .CreateProperty { property: new_property(31, 3, "B", .Number { format: .Plain, decimals: .None, display: .Number })?, pair: .None })?
+    assert_applies(mut w, .EditProperty(Property { name: "Aulas", ..new_property(31, 3, "Z", .Number { format: .Percent, decimals: .Some(1), display: .Number })? }))?
+    assert_applies(mut w, .EditProperty(new_property(31, 3, "K", .Number { format: .Percent, decimals: .Some(1), display: .Number })?))?
+    assert w.properties.get(property_id(31))?.order.to_str() == "K"
+    assert_applies(mut w, .DeleteProperty(property_id(31)))?
+    assert_applies(mut w, .DeleteDatabase(database_id(3)))?
+
+    assert_applies(mut w, .CreateView(new_view(2, 1, 1, "B")?))?
+    assert_applies(mut w, .EditView(View { name: "Quadro", kind: .Board, ..new_view(2, 1, 1, "0V")? }))?
+    assert w.views.get(view_id(2))?.order < w.views.get(view_id(1))?.order
+    assert_applies(mut w, .DeleteView(view_id(2)))?
+    assert w == library()?
+}
+
+test "invalid database, property and view operations are refused" {
+    let w = library()?
+    let base = Database { id: database_id(3), page: page_id(1) }
+    assert_refused(mut w, .IdTaken, .CreateDatabase { database: Database { id: database_id(1), ..base.clone() }, title: new_property(30, 1, "Z", .Title)? })
+    assert_refused(mut w, .IdTaken, .CreateDatabase { database: base.clone(), title: new_property(1, 3, "A", .Title)? })
+    assert_refused(mut w, .NotFound, .CreateDatabase { database: Database { page: page_id(9), ..base.clone() }, title: new_property(30, 3, "A", .Title)? })
+    assert_refused(mut w, .Title, .CreateDatabase { database: base.clone(), title: new_property(30, 3, "A", .Text)? })
+    assert_refused(mut w, .Title, .CreateDatabase { database: base.clone(), title: new_property(30, 1, "Z", .Title)? })
+    assert_refused(mut w, .NotFound, .EditDatabase(base.clone()))
+    assert_refused(mut w, .Owner, .EditDatabase(Database { id: database_id(1), page: page_id(11) }))
+    assert_refused(mut w, .Text, .EditDatabase(Database { id: database_id(1), page: page_id(1), title: "a\0" }))
+    assert_refused(mut w, .NotFound, .DeleteDatabase(database_id(3)))
+
+    let creations: Vec<(Property, Error)> = [
+        (new_property(2, 1, "Z", .Text)?, .IdTaken)
+        (new_property(30, 1, "B", .Text)?, .OrderTaken)
+        (new_property(30, 3, "A", .Text)?, .NotFound)
+        (new_property(30, 1, "Z", .Title)?, .Title)
+        (new_property(30, 1, "Z", .Id { prefix: "", next: 5 })?, .Number)
+        (new_property(30, 1, "Z", relation(3, false, .None))?, .NotFound)
+        (new_property(30, 1, "Z", relation(1, false, .Some(30)))?, .Relation)
+        (new_property(30, 1, "Z", relation(2, false, .Some(21)))?, .Relation)
+        (new_property(30, 1, "Z", .Rollup { relation: property_id(2), property: property_id(1), calculation: .None })?, .NotFound)
+        (new_property(30, 1, "Z", .Rollup { relation: property_id(8), property: property_id(2), calculation: .None })?, .NotFound)
+        (new_property(30, 1, "Z", .Rollup { relation: property_id(6), property: property_id(30), calculation: .None })?, .Cycle)
+        (new_property(30, 1, "Z", .Button { label: "", actions: [.SetValue { property: property_id(1), value: .None }] })?, .ReadOnly)
+        (new_property(30, 1, "Z", .Button { label: "", actions: [.SetValue { property: property_id(3), value: .Some(.Select(choice_id(3))) }] })?, .NotFound)
+        (new_property(30, 1, "Z", .Button { label: "", actions: [.AddRow(database_id(3))] })?, .NotFound)
+        (new_property(30, 1, "Z", .Button { label: "", actions: [.OpenPage(page_id(9))] })?, .NotFound)
+    ]
+    for (property, error) in creations {
+        assert_refused(mut w, error, .CreateProperty { property: property.clone(), pair: .None })
+    }
+    assert_refused(mut w, .NotFound, .EditProperty(new_property(30, 1, "Z", .Text)?))
+    assert_refused(mut w, .Owner, .EditProperty(new_property(2, 2, "Z", .Text)?))
+    assert_refused(mut w, .OrderTaken, .EditProperty(new_property(2, 1, "C", .Text)?))
+    assert_refused(mut w, .PropertyKind, .EditProperty(new_property(2, 1, "B", .Url)?))
+    assert_refused(mut w, .PropertyKind, .EditProperty(new_property(1, 1, "A", .Text)?))
+    assert_refused(mut w, .PropertyKind, .EditProperty(new_property(8, 1, "H", relation(1, false, .Some(21)))?))
+    assert_refused(mut w, .PropertyKind, .EditProperty(new_property(8, 1, "H", relation(2, false, .None))?))
+    assert_refused(mut w, .Title, .DeleteProperty(property_id(1)))
+    assert_refused(mut w, .NotFound, .DeleteProperty(property_id(30)))
+
+    let views: Vec<(View, Error)> = [
+        (new_view(1, 1, 1, "Z")?, .IdTaken)
+        (new_view(2, 1, 1, "A")?, .OrderTaken)
+        (new_view(2, 3, 1, "Z")?, .NotFound)
+        (new_view(2, 1, 9, "Z")?, .NotFound)
+        (new_view(2, 2, 1, "Z")?, .NotFound)
+        (View { sorts: [Sort { property: property_id(20) }], ..new_view(2, 1, 1, "Z")? }, .NotFound)
+        (View { group: .Some(Grouping { property: property_id(3), groups: [GroupState { key: .Choice(choice_id(3)) }] }), ..new_view(2, 1, 1, "Z")? }, .NotFound)
+        (View { filter: .Rule { property: property_id(8), condition: .Contains(pages([11])) }, ..new_view(2, 1, 1, "Z")? }, .NotFound)
+        (View { parent_item: .Some(property_id(7)), ..new_view(2, 1, 1, "Z")? }, .Relation)
+        (View { parent_item: .Some(property_id(8)), ..new_view(2, 1, 1, "Z")? }, .Relation)
+        (View { parent_item: .Some(property_id(2)), ..new_view(2, 1, 1, "Z")? }, .Relation)
+    ]
+    for (view, error) in views { assert_refused(mut w, error, .CreateView(view.clone())) }
+    assert_refused(mut w, .NotFound, .EditView(new_view(2, 1, 1, "Z")?))
+    assert_refused(mut w, .Owner, .EditView(new_view(1, 2, 1, "A")?))
+    assert_refused(mut w, .NotFound, .DeleteView(view_id(2)))
+}
+
+test "a property takes only values of its type, and an empty value clears" {
+    let w = library()?
+    let hash = AssetHash.parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    let day = std.time.Date { year: 2026, month: std.time.Month(2), day: std.time.Day(3) }
+    let samples: Vec<(PropertyKind, Value)> = [
+        (.Text, .Text(plain("ação")))
+        (.Number { format: .Plain, decimals: .None, display: .Number }, .Number(0.5))
+        (.Select(choices([1])), .Select(choice_id(1)))
+        (.MultiSelect(choices([1, 2])), .MultiSelect([choice_id(2)]))
+        (.Status { todo: [], doing: choices([1]), done: [] }, .Status(choice_id(1)))
+        (.Date, .Date(.Day(day)))
+        (.Checkbox, .Checkbox(false))
+        (.Url, .Url("https://example.com"))
+        (.Email, .Email("a@example.com"))
+        (.Phone, .Phone("0000"))
+        (.Files, .Files([File { asset: move hash, name: "nota.pdf" }]))
+        (relation(2, false, .None), pages([21, 22]))
+        (.Person, .Person(["Ana"]))
+        (.Place, .Place { text: "Praça", coordinates: .None })
+    ]
+    for i in 0..samples.len() {
+        add_property(mut w, new_property(40 + i, 1, "Z${i + 1}V", samples[i].0.clone())?)?
+        assert_applies(mut w, set(11, 40 + i, .Some(samples[i].1.clone())))?
+        assert w.pages.get(page_id(11))?.edited_at == time(9)
+        for j in 0..samples.len() {
+            if i != j { assert_refused(mut w, .Value, set(11, 40 + i, .Some(samples[j].1.clone()))) }
+        }
+        w.apply(.EditPage { page: page_id(11), edit: .Font(.Sans), at: time(3) })?
+        assert_applies(mut w, set(11, 40 + i, .None))?
+        assert !w.values.contains(cell(11, 40 + i))
+    }
+    assert_applies(mut w, set(12, 4, .Some(.MultiSelect([choice_id(3), choice_id(4)]))))?
+    w.apply(set(12, 4, .Some(.MultiSelect([]))))?
+    assert !w.values.contains(cell(12, 4))
+
+    assert_refused(mut w, .NotFound, set(11, 3, .Some(.Select(choice_id(3)))))
+    assert_refused(mut w, .Duplicate, set(11, 4, .Some(.MultiSelect([choice_id(3), choice_id(3)]))))
+    assert_refused(mut w, .NotFound, set(11, 8, .Some(pages([12]))))
+    assert_refused(mut w, .NotFound, set(21, 2, .None))
+    assert_refused(mut w, .NotFound, set(1, 2, .None))
+    assert_refused(mut w, .NotFound, set(11, 99, .None))
+
+    let read_only: Vec<PropertyKind> = [
+        .CreatedTime
+        .LastEditedTime
+        .CreatedBy
+        .LastEditedBy
+        .Id { prefix: "T-" }
+        .Rollup { relation: property_id(8), property: property_id(20), calculation: .Some(.CountAll) }
+        .Formula("1 + 1")
+        .Button { label: "Abrir", actions: [] }
+    ]
+    for i in 0..read_only.len() {
+        add_property(mut w, new_property(60 + i, 1, "a${i + 1}V", read_only[i].clone())?)?
+        for value in [Option<Value>.None, .Some(.Number(1.0)), .Some(.Id(1)), .Some(.Formula(.Number(1.0)))] {
+            assert_refused(mut w, .ReadOnly, set(11, 60 + i, value.clone()))
+        }
+    }
+    assert_refused(mut w, .ReadOnly, set(11, 1, .Some(.Title("Nota"))))
+}
+
+test "a page doesn't enter or leave a database, and rows can be reordered" {
+    let w = library()?
+    let order = OrderKey.parse("Z")?
+    assert_applies(mut w, .MovePage { page: page_id(11), parent: .Database(database_id(1)), order: order.clone() })?
+    assert_refused(mut w, .OrderTaken, .MovePage { page: page_id(12), parent: .Database(database_id(1)), order: order.clone() })
+    assert_refused(mut w, .Owner, .MovePage { page: page_id(11), parent: .Root, order: order.clone() })
+    assert_refused(mut w, .Owner, .MovePage { page: page_id(11), parent: .Database(database_id(2)), order: order.clone() })
+    w.apply(.CreatePage(new_page(2, .Root, "B")?))?
+    assert_refused(mut w, .Owner, .MovePage { page: page_id(2), parent: .Database(database_id(1)), order: OrderKey.parse("Y")? })
+    assert_refused(mut w, .Cycle, .MovePage { page: page_id(1), parent: .Page(page_id(11)), order: order.clone() })
+    assert_refused(mut w, .PageInUse, .RemovePage(page_id(1)))
+    w.apply(.DeletePage { page: page_id(1), at: time(5) })?
+    assert w.in_trash(page_id(11)) && !w.in_trash(page_id(2))
+}
+
+test "both sides of a two-way relation change together and return to the same positions" {
+    let w = library()?
+    for row in [11u64, 12, 13] { w.apply(set(row, 8, .Some(pages([21]))))? }
+    assert listed(w, 21, 21) == [page_id(11), page_id(12), page_id(13)]
+    assert_applies(mut w, set(12, 8, .Some(pages([22]))))?
+    assert listed(w, 21, 21) == [page_id(11), page_id(13)] && listed(w, 22, 21) == [page_id(12)]
+    assert_applies(mut w, set(21, 21, .Some(pages([13, 12, 11]))))?
+    assert listed(w, 12, 8) == [page_id(22), page_id(21)]
+    assert_applies(mut w, set(21, 21, .None))?
+    assert listed(w, 11, 8).is_empty() && listed(w, 12, 8) == [page_id(22)]
+    assert_refused(mut w, .Relation, .SetValue { cell: cell(11, 8), value: .Some(pages([22])), positions: [2], at: time(9) })
+    assert_refused(mut w, .Relation, .SetValue { cell: cell(11, 8), value: .Some(pages([22])), positions: [0, 0], at: time(9) })
+    assert_applies(mut w, .SetValue { cell: cell(11, 8), value: .Some(pages([22])), positions: [0], at: time(9) })?
+    assert listed(w, 22, 21) == [page_id(11), page_id(12)]
+
+    let h = History.new()
+    let changes = h.apply(mut w, [set(11, 8, .Some(pages([21])))])?
+    let expected: Vec<RecordId> = [.Page(page_id(11)), .Value(cell(11, 8)), .Value(cell(21, 21)), .Value(cell(22, 21))]
+    assert changes[0].records.len() == 4
+    for id in expected { assert changes[0].records.contains(id) }
+}
+
+test "a relation keeps the rows that go to the trash" {
+    let w = library()?
+    w.apply(set(11, 8, .Some(pages([21, 22]))))?
+    let values = w.values.clone()
+    assert_applies(mut w, .DeletePage { page: page_id(21), at: time(5) })?
+    assert w.values == values
+    assert_applies(mut w, set(12, 8, .Some(pages([21]))))?
+}
+
+test "nested rows have one parent and no cycles" {
+    let w = library()?
+    w.apply(.EditView(View { parent_item: .Some(property_id(6)), ..new_view(1, 1, 1, "A")? }))?
+    assert_applies(mut w, set(12, 6, .Some(pages([11]))))?
+    assert_applies(mut w, set(12, 7, .Some(pages([13]))))?
+    assert listed(w, 13, 6) == [page_id(12)] && listed(w, 11, 7) == [page_id(12)]
+    assert_refused(mut w, .Cycle, set(11, 6, .Some(pages([11]))))
+    assert_refused(mut w, .Cycle, set(11, 6, .Some(pages([13]))))
+    assert_refused(mut w, .Cycle, set(13, 7, .Some(pages([11]))))
+    assert_refused(mut w, .Relation, set(13, 6, .Some(pages([11, 12]))))
+    assert_refused(mut w, .Relation, set(11, 7, .Some(pages([12, 13]))))
+    assert_refused(mut w, .Relation, .EditProperty(new_property(6, 1, "F", relation(1, false, .Some(7)))?))
+
+    w.apply(.EditView(new_view(1, 1, 1, "A")?))?
+    assert_applies(mut w, set(11, 6, .Some(pages([13]))))?
+    assert_refused(mut w, .Cycle, .EditView(View { parent_item: .Some(property_id(6)), ..new_view(1, 1, 1, "A")? }))
+}
+
+test "deleting a property takes every reference to it" {
+    let w = library()?
+    w.apply(set(11, 8, .Some(pages([21]))))?
+    let on_relation: Filter = .Rule { property: property_id(8), condition: .NotEmpty }
+    let on_text: Filter = .Rule { property: property_id(2), condition: .NotEmpty }
+    add_property(mut w, new_property(30, 1, "a1", .Rollup { relation: property_id(8), property: property_id(20), calculation: .None })?)?
+    add_property(mut w, new_property(31, 1, "a2", .Rollup { relation: property_id(6), property: property_id(30), calculation: .None })?)?
+    add_property(mut w, new_property(32, 1, "a3", .Button { label: "Ligar", actions: [
+        .SetValue { property: property_id(8), value: .Some(pages([22])) }
+        .SetValue { property: property_id(2), value: .None }
+    ] })?)?
+    w.apply(.EditView(View {
+        filter: .All([.Any([on_relation.clone()]), on_text.clone()])
+        sorts: [Sort { property: property_id(8) }, Sort { property: property_id(2) }]
+        group: .Some(Grouping { property: property_id(8), groups: [GroupState { key: .Page(page_id(21)) }] })
+        subgroup: .Some(Grouping { property: property_id(3) })
+        colors: [
+            ColorRule { filter: on_relation.clone(), color: .Red }
+            ColorRule { filter: on_text.clone(), target: .Cell(property_id(8)), color: .Blue }
+            ColorRule { filter: .All([]), color: .Green }
+        ]
+        properties: [ViewProperty { property: property_id(8) }, ViewProperty { property: property_id(30) }, ViewProperty { property: property_id(2) }]
+        preview: .Files(property_id(8))
+        ..new_view(1, 1, 1, "A")?
+    }))?
+    assert_applies(mut w, .DeleteProperty(property_id(8)))?
+
+    let v = w.views.get(view_id(1))?
+    assert v.filter == .All([on_text.clone()])
+    assert v.sorts == [Sort { property: property_id(2) }]
+    assert v.group == .Some(Grouping { property: property_id(3) }) && v.subgroup.is_none()
+    assert v.colors == [ColorRule { filter: .All([]), color: .Green }]
+    assert v.properties == [ViewProperty { property: property_id(2) }]
+    assert v.preview == .None
+    assert !w.properties.contains(property_id(30)) && !w.properties.contains(property_id(31))
+    assert w.properties.get(property_id(32))?.kind == .Button { label: "Ligar", actions: [.SetValue { property: property_id(2), value: .None }] }
+    assert w.properties.get(property_id(21))?.kind == relation(1, false, .None)
+    assert listed(w, 21, 21) == [page_id(11)] && !w.values.contains(cell(11, 8))
+
+    w.apply(.EditView(View { parent_item: .Some(property_id(6)), ..new_view(1, 1, 1, "A")? }))?
+    assert_applies(mut w, .DeleteProperty(property_id(6)))?
+    assert w.views.get(view_id(1))?.parent_item.is_none()
+}
+
+test "deleting an option takes every reference to it" {
+    let w = library()?
+    w.apply(set(11, 3, .Some(.Select(choice_id(1)))))?
+    w.apply(set(11, 4, .Some(.MultiSelect([choice_id(3), choice_id(4)]))))?
+    w.apply(set(12, 4, .Some(.MultiSelect([choice_id(3)]))))?
+    add_property(mut w, new_property(30, 1, "a1", .Button { label: "", actions: [
+        .SetValue { property: property_id(4), value: .Some(.MultiSelect([choice_id(3), choice_id(4)])) }
+        .SetValue { property: property_id(3), value: .Some(.Select(choice_id(1))) }
+    ] })?)?
+    w.apply(.EditView(View {
+        filter: .Any([
+            .Rule { property: property_id(4), condition: .Contains(.MultiSelect([choice_id(3), choice_id(4)])) }
+            .Rule { property: property_id(3), condition: .Is(.Select(choice_id(1))) }
+        ])
+        group: .Some(Grouping { property: property_id(3), groups: [GroupState { key: .Choice(choice_id(1)) }, GroupState { key: .Choice(choice_id(2)) }] })
+        colors: [ColorRule { filter: .Rule { property: property_id(3), condition: .Is(.Select(choice_id(1))) }, color: .Red }]
+        ..new_view(1, 1, 1, "A")?
+    }))?
+    assert_applies(mut w, .EditProperty(new_property(3, 1, "C", .Select(choices([2, 8])))?))?
+    assert_applies(mut w, .EditProperty(new_property(4, 1, "D", .MultiSelect(choices([4])))?))?
+    assert !w.values.contains(cell(11, 3)) && !w.values.contains(cell(12, 4))
+    assert w.values.get(cell(11, 4))? == .MultiSelect([choice_id(4)])
+    let v = w.views.get(view_id(1))?
+    assert v.filter == .Any([.Rule { property: property_id(4), condition: .Contains(.MultiSelect([choice_id(4)])) }])
+    assert v.group == .Some(Grouping { property: property_id(3), groups: [GroupState { key: .Choice(choice_id(2)) }] })
+    assert v.colors.is_empty()
+    assert w.properties.get(property_id(30))?.kind == .Button { label: "", actions: [
+        .SetValue { property: property_id(4), value: .Some(.MultiSelect([choice_id(4)])) }
+    ] }
+    w.apply(set(11, 5, .Some(.Status(choice_id(5)))))?
+    assert_applies(mut w, .EditProperty(new_property(5, 1, "E", .Status { todo: [], doing: [], done: choices([5]) })?))?
+    assert w.values.get(cell(11, 5))? == .Status(choice_id(5))
+}
+
+test "erasing a row takes its values and every reference to it" {
+    let w = library()?
+    add_property(mut w, new_property(30, 2, "C", relation(1, false, .None))?)?
+    add_property(mut w, new_property(31, 2, "D", .Button { label: "", actions: [.OpenPage(page_id(11))] })?)?
+    w.apply(set(11, 2, .Some(.Text(plain("a")))))?
+    w.apply(set(11, 8, .Some(pages([21]))))?
+    w.apply(set(22, 30, .Some(pages([11, 12]))))?
+    w.apply(.EditView(View { filter: .Rule { property: property_id(6), condition: .Is(pages([11])) }, ..new_view(1, 1, 1, "A")? }))?
+    assert_applies(mut w, .RemovePage(page_id(11)))?
+    assert listed(w, 21, 21).is_empty() && listed(w, 22, 30) == [page_id(12)]
+    assert w.views.get(view_id(1))?.filter == .All([])
+    assert w.properties.get(property_id(31))?.kind == .Button { label: "", actions: [] }
+    assert w.values.len() == 1
+
+    // Nothing in the row itself tells that other records name it.
+    assert_applies(mut w, .RemovePage(page_id(12)))?
+    assert w.values.is_empty()
+}
+
+test "each row gets the next number of an Id property" {
+    let w = library()?
+    w.apply(.DeletePage { page: page_id(12), at: time(5) })?
+    assert_applies(mut w, .CreateProperty { property: new_property(30, 1, "a1", .Id { prefix: "T-" })?, pair: .None })?
+    for (row, number) in [(11u64, 1u64), (12, 2), (13, 3)] { assert w.values.get(cell(row, 30))? == .Id(number) }
+    assert_applies(mut w, .CreatePage(new_page(14, .Database(database_id(1)), "D")?))?
+    assert w.values.get(cell(14, 30))? == .Id(4)
+    assert_applies(mut w, .RemovePage(page_id(12)))?
+    assert_applies(mut w, .RemovePage(page_id(14)))?
+    w.apply(.CreatePage(new_page(15, .Database(database_id(1)), "E")?))?
+    assert w.values.get(cell(15, 30))? == .Id(4)
+    assert_applies(mut w, .EditProperty(new_property(30, 1, "a1", .Id { prefix: "N-", next: 5 })?))?
+    assert_refused(mut w, .PropertyKind, .EditProperty(new_property(30, 1, "a1", .Id { prefix: "N-", next: 1 })?))
+}
+
+test "deleting a database erases its rows, what is inside them and the relations to it" {
+    let w = library()?
+    w.apply(.CreatePage(new_page(2, .Page(page_id(21)), "A")?))?
+    w.apply(.CreateBlock { block: new_block(20, 2, .None, "A", .Toggle)?, inside: [], at: time(3) })?
+    w.apply(.CreateDatabase { database: Database { id: database_id(3), page: page_id(2) }, title: new_property(40, 3, "A", .Title)? })?
+    w.apply(.CreatePage(new_page(31, .Database(database_id(3)), "A")?))?
+    w.apply(.CreateBlock { block: new_block(21, 1, .None, "B", .Database { database: database_id(3), full_page: true })?, inside: [], at: time(3) })?
+    w.apply(.CreateView(new_view(2, 3, 21, "A")?))?
+    w.apply(set(11, 8, .Some(pages([21]))))?
+    assert_applies(mut w, .DeleteDatabase(database_id(2)))?
+    assert w.databases.len() == 1 && w.pages.len() == 4 && w.blocks.len() == 1 && w.views.len() == 1
+    assert !w.properties.contains(property_id(8)) && w.values.is_empty()
+}
+
+test "a database stays when its block or its page is deleted" {
+    let w = library()?
+    assert_applies(mut w, .DeletePage { page: page_id(1), at: time(5) })?
+    assert_applies(mut w, .RestorePage(page_id(1)))?
+    let at = time(6)
+    assert_applies(mut w, .EditBlock { block: block_id(1), edit: .Kind(.Database { database: database_id(1), full_page: true }), at })?
+    assert_refused(mut w, .BlockInUse, .EditBlock { block: block_id(1), edit: .Kind(.Quote), at })
+    assert_refused(mut w, .BlockInUse, .EditBlock { block: block_id(1), edit: .Kind(.Database { database: database_id(2), full_page: true }), at })
+    assert_refused(mut w, .NotFound, .CreateBlock { block: new_block(2, 1, .None, "B", .Database { database: database_id(3), full_page: true })?, inside: [], at })
+    assert_applies(mut w, .DeleteBlock { block: block_id(1), at })?
+    assert w.views.is_empty() && w.databases.len() == 2 && w.pages.get(page_id(1))?.edited_at == at
+}
+
+/// Every record of the workspace, to load another one.
+priv fn all_records(w: Workspace) -> Vec<Record> {
+    let records = [Record.Page(p.clone()) for p in w.pages.values_view()]
+    for b in w.blocks.values_view() { records.push(.Block(b.clone())) }
+    for d in w.databases.values_view() { records.push(.Database(d.clone())) }
+    for p in w.properties.values_view() { records.push(.Property(p.clone())) }
+    for v in w.views.values_view() { records.push(.View(v.clone())) }
+    for (cell, value) in w.values.entries() { records.push(.Value { cell, value: value.clone() }) }
+    records
+}
+
+test "records are written together only if they form a valid workspace" {
+    let w = library()?
+    w.apply(set(11, 8, .Some(pages([21]))))?
+    let loaded = Workspace.new()
+    loaded.apply(.SetRecords { write: all_records(w), erase: [] })?
+    assert loaded == w
+    loaded.apply(.CreatePage(new_page(14, .Database(database_id(1)), "D")?))?
+
+    let invalid: Vec<(Record, Error)> = [
+        (.Page(new_page(14, .Page(page_id(9)), "A")?), .NotFound)
+        (.Page(new_page(14, .Database(database_id(1)), "A")?), .OrderTaken)
+        (.Page(new_page(1, .Page(page_id(11)), "A")?), .Cycle)
+        (.Block(new_block(2, 1, .None, "A", .Quote)?), .OrderTaken)
+        (.Block(new_block(2, 1, .None, "B", .Columns)?), .Columns)
+        (.Block(new_block(2, 1, .Some(block_id(2)), "B", .Quote)?), .Cycle)
+        (.Property(new_property(30, 1, "a1", .Id { prefix: "", next: 1 })?), .NotFound)
+        (.Value { cell: cell(12, 8), value: pages([21]) }, .Relation)
+        (.Value { cell: cell(12, 2), value: .Text(plain("")) }, .Value)
+        (.Value { cell: cell(12, 1), value: .Title("a") }, .ReadOnly)
+        (.Value { cell: cell(21, 2), value: .Text(plain("a")) }, .NotFound)
+        (.View(new_view(2, 1, 1, "A")?), .OrderTaken)
+    ]
+    for (record, error) in invalid {
+        assert_refused(mut w, error, .SetRecords { write: [record.clone()], erase: [] })
+    }
+    assert_refused(mut w, .NotFound, .SetRecords { write: [], erase: [.Page(page_id(9))] })
+    assert_refused(mut w, .NotFound, .SetRecords { write: [], erase: [.Database(database_id(1))] })
+    assert_refused(mut w, .Title, .SetRecords { write: [], erase: [.Property(property_id(1))] })
+    let page = new_page(14, .Root, "Z")?
+    assert_refused(mut w, .Duplicate, .SetRecords { write: [.Page(page.clone()), .Page(page.clone())], erase: [] })
+}
+
+test "typing in a title is one step until a pause or a change of place" {
+    let w = library()?
+    let h = History.new()
+    let start = w.clone()
+    h.type_title(mut w, page_id(11), "o", time(5))?
+    h.type_title(mut w, page_id(11), "oi", time(4 + TYPING_PAUSE))?
+    let first = w.clone()
+    h.type_title(mut w, page_id(11), "oi!", time(4 + 2 * TYPING_PAUSE))?
+    let paused = w.clone()
+    h.type_text(mut w, block_id(1), plain("a"), time(5 + 2 * TYPING_PAUSE))?
+    let other = w.clone()
+    h.type_title(mut w, page_id(11), "oi!!", time(6 + 2 * TYPING_PAUSE))?
+    for expected in [other, paused, first, start] {
+        h.undo(mut w)?
+        assert w == expected
+    }
+    assert h.undo(mut w)?.is_empty()
+}

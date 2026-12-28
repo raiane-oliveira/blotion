@@ -20,14 +20,23 @@ pub enum BlockEdit {
 }
 
 /// A change to a `Workspace`. `at` is the current time: it becomes the `edited_at` of the page
-/// whose fields or blocks change. Moving, deleting and restoring a page don't count as editing it.
+/// whose fields, blocks or values change. Moving, deleting and restoring a page don't count as
+/// editing it, nor do changes to databases, properties and views, or to the other side of a two-way
+/// relation.
+///
+/// What is erased is also taken out of everything that refers to it: values, relations, rollups,
+/// buttons and the settings of the views. Only links and mentions of a page in the blocks stay.
 @derive(Eq)
 pub enum Operation {
+    /// A page in a database is a row, and gets the next number of each `Id` property.
     CreatePage { page: Page }
-    /// Erases a page that has no blocks, no child pages and no `Subpage` block.
+    /// Erases a page that has no blocks, no child pages, no databases and no `Subpage` block. A row
+    /// takes its values with it. The number of a blank row, if it was the last one given, is free
+    /// again.
     RemovePage { page: PageId }
     EditPage { page: PageId, edit: PageEdit, at: std.time.Timestamp }
-    /// A page shown by a `Subpage` block only changes parent after that block is deleted.
+    /// A page shown by a `Subpage` block only changes parent after that block is deleted. A row
+    /// stays in its database.
     MovePage { page: PageId, parent: Parent, order: OrderKey }
     /// Puts the page in the trash. Its blocks, its child pages and the blocks that point to it stay
     /// as they are.
@@ -38,6 +47,33 @@ pub enum Operation {
     EditBlock { block: BlockId, edit: BlockEdit, at: std.time.Timestamp }
     /// Moves the block and its descendants within the page.
     MoveBlock { block: BlockId, parent: Option<BlockId>, order: OrderKey, at: std.time.Timestamp }
-    /// Erases the block and its descendants.
+    /// Erases the block, its descendants and the views they show. The databases stay.
     DeleteBlock { block: BlockId, at: std.time.Timestamp }
+    /// `title` is the `Title` property, which every database has.
+    CreateDatabase { database: Database, title: Property }
+    /// Replaces the database with the same id, which stays in its page.
+    EditDatabase { database: Database }
+    /// Erases the database with its properties, views and rows, everything inside the rows, the
+    /// blocks that show the database and the relations to it.
+    DeleteDatabase { database: DatabaseId }
+    /// `pair` is the other side of a two-way relation. An `Id` property numbers the rows that exist,
+    /// from the oldest to the newest. Views don't show the property until they are edited.
+    CreateProperty { property: Property, pair: Option<Property> }
+    /// Replaces the property with the same id, which stays in its database and keeps its type. The
+    /// options left out are erased.
+    EditProperty { property: Property }
+    /// Erases the property, its values and the rollups that read it. The other side of a two-way
+    /// relation stays as a one-way relation.
+    DeleteProperty { property: PropertyId }
+    /// An empty value is the same as `.None`, which clears. In a two-way relation the pages linked and
+    /// unlinked change too. `positions` has, for each page of the relation, where the row goes in the
+    /// page's list if it isn't there; without it, the row goes to the end.
+    SetValue { cell: Cell, value: Option<Value>, positions: Vec<u64> = [], at: std.time.Timestamp }
+    CreateView { view: View }
+    /// Replaces the view with the same id, which stays in its database and block.
+    EditView { view: View }
+    DeleteView { view: ViewId }
+    /// Writes and erases whole records, then checks the entire workspace. Undoes the operations that
+    /// change many records, and loads a saved workspace in one pass.
+    SetRecords { write: Vec<Record>, erase: Vec<RecordId> }
 }

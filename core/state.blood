@@ -2,23 +2,39 @@ namespace core
 
 /// Everything the user has, in memory. `Workspace.apply` keeps these rules, so change a workspace
 /// only through it:
-/// - parents exist, and no page or block is inside itself;
+/// - parents exist, and no page or block is inside itself, even through a database;
 /// - siblings have different order keys, counting the pages in the trash;
 /// - a `Column` is always directly inside a `Columns`, which has one or more and nothing else;
-/// - a `Subpage` block is in the parent of its page, and each page has at most one.
+/// - a `Subpage` block is in the parent of its page, and each page has at most one;
+/// - a database has one `Title` property;
+/// - a value is in a row of the property's database, has the property's type and isn't empty, and
+///   only `Id`, among the automatic and calculated properties, has values: one in every row;
+/// - ids in properties, values and views name what exists, including rows in the trash;
+/// - the two sides of a two-way relation always match;
+/// - a view is on a `Database` block of its database, and the relation in its `parent_item` has no
+///   cycles.
 @derive(Eq)
 pub struct Workspace {
     pub pages: Map<PageId, Page> = Map.new()
     pub blocks: Map<BlockId, Block> = Map.new()
+    pub databases: Map<DatabaseId, Database> = Map.new()
+    pub properties: Map<PropertyId, Property> = Map.new()
+    pub values: Map<Cell, Value> = Map.new()
+    pub views: Map<ViewId, View> = Map.new()
+    /// The order keys of the pages under each parent that has any, so that adding a page doesn't
+    /// search all the others.
+    priv page_orders: Map<Parent, Set<OrderKey>> = Map.new()
 }
 
-/// Whether the page or one of the pages above it was deleted.
+pub fn Workspace.new() -> Workspace { Workspace {} }
+
+/// Whether the page or one of the pages above it was deleted. The page that holds a database is
+/// above its rows.
 pub fn Workspace.in_trash(w: Workspace, page: PageId) -> bool {
-    let at = page
-    while w.pages.get_view(at) is .Some(p) {
-        if p.deleted_at.is_some() { return true }
-        let .Page(above) = p.parent else { return false }
-        at = above
+    let at = Option.Some(page)
+    while at is .Some(id) {
+        if w.pages.get_view(id) is .Some(p) && p.deleted_at.is_some() { return true }
+        at = page_above(w, id)
     }
     false
 }
@@ -32,18 +48,42 @@ pub fn Workspace.apply(mut w: Workspace, move operation: Operation) -> Operation
             let id = page.id
             if w.pages.contains(id) { fail .IdTaken }
             w.check_page_place(id, page.parent, page.order)?
+            for property in id_properties(w, page.parent) {
+                let number: u64 = 0
+                w.properties.modify(property) { mut p =>
+                    if p.kind is .Id { prefix, next } {
+                        number = next
+                        p.kind = .Id { prefix: prefix.clone(), next: next + 1 }
+                    }
+                }
+                w.values.insert(Cell { row: id, property }, .Id(number))
+            }
+            add_page_order(mut w.page_orders, page.parent, page.order)
             w.pages.insert(id, move page)
             .RemovePage(id)
         }
         .RemovePage(id) => {
             let removed = w.page(id)?.to_owned()
-            for p in w.pages.values_view() {
-                if p.parent == .Page(id) { fail .PageInUse }
+            if w.page_orders.contains(.Page(id)) { fail .PageInUse }
+            for d in w.databases.values_view() {
+                if d.page == id { fail .PageInUse }
             }
             for b in w.blocks.values_view() {
                 if b.page == id { fail .PageInUse }
             }
             if w.subpage_block(id).is_some() { fail .PageInUse }
+            if !w.is_blank(removed) {
+                let gone = Gone {}
+                gone.pages.insert(id)
+                return erase(mut w, move gone, [])?
+            }
+            for property in id_properties(w, removed.parent) {
+                w.values.remove(Cell { row: id, property })
+                w.properties.modify(property) { mut p =>
+                    if p.kind is .Id { prefix, next } { p.kind = .Id { prefix: prefix.clone(), next: next - 1 } }
+                }
+            }
+            w.remove_page_order(removed)
             w.pages.remove(id)
             .CreatePage(move removed)
         }
@@ -64,7 +104,12 @@ pub fn Workspace.apply(mut w: Workspace, move operation: Operation) -> Operation
         .MovePage { page: id, parent, order } => {
             let page = w.page(id)?.to_owned()
             w.check_page_place(id, parent, order)?
-            if parent != page.parent && w.subpage_block(id).is_some() { fail .Subpage }
+            if parent != page.parent {
+                if parent is .Database(_) || page.parent is .Database(_) { fail .Owner }
+                if w.subpage_block(id).is_some() { fail .Subpage }
+            }
+            w.remove_page_order(page)
+            add_page_order(mut w.page_orders, parent, order)
             let old_parent = std.mem.replace(mut page.parent, parent)
             let old_order = std.mem.replace(mut page.order, move order)
             w.pages.insert(id, move page)
@@ -101,6 +146,9 @@ pub fn Workspace.apply(mut w: Workspace, move operation: Operation) -> Operation
                 .Kind(kind) => {
                     if (kind is .Columns) != (block.kind is .Columns) { fail .Columns }
                     if (kind is .Column(_)) != (block.kind is .Column(_)) { fail .Columns }
+                    if block.kind is .Database { database, .. } && !(kind is .Database { database: to, .. } && to == database) {
+                        for v in w.views.values_view() { if v.block == id { fail .BlockInUse } }
+                    }
                     let old = std.mem.replace(mut block.kind, move kind)
                     w.check_target(block)?
                     .Kind(move old)
@@ -127,11 +175,125 @@ pub fn Workspace.apply(mut w: Workspace, move operation: Operation) -> Operation
             let block = w.block(id)?.to_owned()
             w.check_leaves_column(block)?
             let inside = w.descendants(block)
+            let has_views = false
+            for v in w.views.values_view() {
+                if v.block == id || inside.any({ b => b.id == v.block }) { has_views = true }
+            }
+            if has_views {
+                let page = w.page(block.page)?.to_owned()
+                page.edited_at = at
+                let gone = Gone {}
+                gone.blocks.insert(id)
+                return erase(mut w, move gone, [.Page(move page)])?
+            }
             w.blocks.remove(id)
             for b in inside { w.blocks.remove(b.id) }
             let edited_at = w.set_edited_at(block.page, at)
             .CreateBlock { block: move block, inside: move inside, at: edited_at }
         }
+        .CreateDatabase { database, title } => {
+            if w.databases.contains(database.id) || w.properties.contains(title.id) { fail .IdTaken }
+            set_records(mut w, [.Database(move database), .Property(move title)], [])?
+        }
+        .EditDatabase(database) => {
+            let .Some(before) = w.databases.get_cloned(database.id) else { fail .NotFound }
+            if database.page != before.page { fail .Owner }
+            database.check()?
+            w.databases.insert(database.id, move database)
+            .EditDatabase(move before)
+        }
+        .DeleteDatabase(id) => {
+            if !w.databases.contains(id) { fail .NotFound }
+            let gone = Gone {}
+            gone.databases.insert(id)
+            erase(mut w, move gone, [])?
+        }
+        .CreateProperty { property, pair } => {
+            if w.properties.contains(property.id) { fail .IdTaken }
+            let write: Vec<Record> = []
+            if property.kind is .Id { prefix, next } {
+                if next != 1 { fail .Number }
+                let rows = [(p.created_at, p.id) for p in w.pages.values_view() if p.parent == .Database(property.database)]
+                rows.sort()
+                for i in 0..rows.len() {
+                    write.push(.Value { cell: Cell { row: rows[i].1, property: property.id }, value: .Id(i + 1) })
+                }
+                property.kind = .Id { prefix: prefix.clone(), next: rows.len() + 1 }
+            }
+            write.push(.Property(move property))
+            if move pair is .Some(other) {
+                if w.properties.contains(other.id) { fail .IdTaken }
+                write.push(.Property(move other))
+            }
+            set_records(mut w, move write, [])?
+        }
+        .EditProperty(property) => {
+            let .Some(before) = w.properties.get_cloned(property.id) else { fail .NotFound }
+            if property.database != before.database { fail .Owner }
+            if property.kind != before.kind {
+                if !keeps_type(before.kind, property.kind) { fail .PropertyKind }
+                let gone = Gone {}
+                let kept = choice_ids(property.kind)
+                for choice in choice_ids(before.kind) {
+                    if !kept.contains(choice) { gone.choices.insert((property.id, choice)) }
+                }
+                return erase(mut w, move gone, [.Property(move property)])?
+            }
+            property.check()?
+            for p in w.properties.values_view() {
+                if p.id != property.id && p.database == property.database && p.order == property.order { fail .OrderTaken }
+            }
+            w.properties.insert(property.id, move property)
+            .EditProperty(move before)
+        }
+        .DeleteProperty(id) => {
+            let .Some(property) = w.properties.get_view(id) else { fail .NotFound }
+            if property.kind is .Title { fail .Title }
+            let gone = Gone {}
+            gone.properties.insert(id)
+            erase(mut w, move gone, [])?
+        }
+        .SetValue { cell, value, positions, at } => {
+            let .Some(property) = w.properties.get_cloned(cell.property) else { fail .NotFound }
+            if w.page(cell.row)?.parent != .Database(property.database) { fail .NotFound }
+            if !is_writable(property.kind) { fail .ReadOnly }
+            if value is .Some(v) {
+                check_value(w, property, v)?
+                if is_empty_value(v) { value = .None }
+            }
+            let before = w.values.get_cloned(cell)
+            let old_positions: Vec<u64> = []
+            if property.kind is .Relation { pair, .. } {
+                let new = related_pages(value)
+                w.check_nesting(cell, pair, new)?
+                if pair is .Some(other) {
+                    old_positions = w.link_other_side(cell.row, other, related_pages(before), new, positions)?
+                }
+            }
+            if move value is .Some(v) { w.values.insert(cell, move v) } else { w.values.remove(cell) }
+            .SetValue { cell, value: move before, positions: move old_positions, at: w.set_edited_at(cell.row, at) }
+        }
+        .CreateView(view) => {
+            let id = view.id
+            if w.views.contains(id) { fail .IdTaken }
+            check_view(w, view)?
+            w.check_view_order(view)?
+            w.views.insert(id, move view)
+            .DeleteView(id)
+        }
+        .EditView(view) => {
+            let .Some(before) = w.views.get_cloned(view.id) else { fail .NotFound }
+            if view.database != before.database || view.block != before.block { fail .Owner }
+            check_view(w, view)?
+            w.check_view_order(view)?
+            w.views.insert(view.id, move view)
+            .EditView(move before)
+        }
+        .DeleteView(id) => {
+            let .Some(removed) = w.views.remove(id) else { fail .NotFound }
+            .CreateView(move removed)
+        }
+        .SetRecords { write, erase: erased } => set_records(mut w, move write, move erased)?
     }
 }
 
@@ -178,21 +340,168 @@ priv fn Workspace.descendants(w: Workspace, block: Block) -> Vec<Block> {
 }
 
 priv fn Workspace.check_page_place(w: Workspace, id: PageId, parent: Parent, order: OrderKey) fails { Error } {
-    match parent {
-        .Root => {}
-        .Page(page) => {
-            let at = page
-            loop {
-                if at == id { fail .Cycle }
-                let .Page(above) = w.page(at)?.parent else { break }
-                at = above
+    let at: Option<PageId> = match parent {
+        .Root => .None
+        .Page(page) => .Some(page)
+        .Database(database) => {
+            let .Some(d) = w.databases.get_view(database) else { fail .NotFound }
+            .Some(d.page)
+        }
+    }
+    while at is .Some(above) {
+        if above == id { fail .Cycle }
+        w.page(above)?
+        at = page_above(w, above)
+    }
+    if w.pages.get_view(id) is .Some(page) && page.parent == parent && page.order == order { return }
+    if w.page_orders.get_view(parent) is .Some(orders) && orders.contains(order) { fail .OrderTaken }
+}
+
+priv fn Workspace.remove_page_order(mut w: Workspace, page: Page) {
+    let empty = false
+    w.page_orders.modify(page.parent) { mut orders =>
+        orders.remove(page.order)
+        empty = orders.is_empty()
+    }
+    if empty { let _ = w.page_orders.remove(page.parent) }
+}
+
+/// The `Id` properties of the database that `parent` is, if it is one.
+priv fn id_properties(w: Workspace, parent: Parent) -> Vec<PropertyId> {
+    let .Database(database) = parent else { return [] }
+    [p.id for p in w.properties.values_view() if p.database == database && p.kind is .Id { .. }]
+}
+
+/// Whether nothing refers to the page and, if it's a row, it has no values but the last number of
+/// each `Id` property. Creating a blank page again restores all there was, without a check of the
+/// entire workspace.
+priv fn Workspace.is_blank(w: Workspace, page: Page) -> bool {
+    let gone = Gone {}
+    gone.pages.insert(page.id)
+    let related = false
+    for p in w.properties.values_view() {
+        if p.kind is .Button { .. } && strip_property(p, gone) != p { return false }
+        if p.kind is .Relation { database, pair, .. } && page.parent == .Database(database) {
+            related = true
+            // The other side of a two-way relation is among the values of the row.
+            if pair.is_none() {
+                for target in w.pages.keys_view() {
+                    if w.values.get_view(Cell { row: target, property: p.id }) is .Some(.Relation(pages)) && pages.contains(page.id) {
+                        return false
+                    }
+                }
             }
         }
-        // A workspace has no databases for a page to be a row of.
-        .Database(_) => fail .NotFound
+        if page.parent == .Database(p.database) {
+            let value = w.values.get_view(Cell { row: page.id, property: p.id })
+            if p.kind is .Id { next, .. } {
+                if !(value is .Some(.Id(number)) && number + 1 == next) { return false }
+            } else if value.is_some() { return false }
+        }
     }
-    for p in w.pages.values_view() {
-        if p.id != id && p.parent == parent && p.order == order { fail .OrderTaken }
+    if related {
+        for v in w.views.values_view() { if strip_view(v, gone) != v { return false } }
+    }
+    true
+}
+
+/// Whether both kinds are of the same type, and the values stored under one are valid under the
+/// other once the options that are gone are erased.
+priv fn keeps_type(before: PropertyKind, after: PropertyKind) -> bool {
+    match before {
+        .Number { .. } => after is .Number { .. }
+        .Select(_) => after is .Select(_)
+        .MultiSelect(_) => after is .MultiSelect(_)
+        .Status { .. } => after is .Status { .. }
+        .Id { next, .. } => after is .Id { next: same, .. } && same == next
+        .Relation { database, pair, .. } => after is .Relation { database: to, pair: other, .. } && to == database && other == pair
+        .Rollup { .. } => after is .Rollup { .. }
+        .Formula(_) => after is .Formula(_)
+        .Button { .. } => after is .Button { .. }
+        _ => before == after
+    }
+}
+
+priv fn related_pages(value: Option<Value>) -> Vec<PageId> {
+    if value is .Some(.Relation(pages)) { pages.clone() } else { [] }
+}
+
+/// Refuses a relation that would put a row under itself in a view that nests rows. `pair` is the
+/// other side of the relation, and `pages` its new value in the cell.
+priv fn Workspace.check_nesting(w: Workspace, cell: Cell, pair: Option<PropertyId>, pages: Vec<PageId>) fails { Error } {
+    if pages.is_empty() { return }
+    for v in w.views.values_view() {
+        let .Some(parent_item) = v.parent_item else { continue }
+        if parent_item == cell.property {
+            let at = Option.Some(pages[0])
+            while at is .Some(row) {
+                if row == cell.row { fail .Cycle }
+                at = parent_row(w, parent_item, row)
+            }
+        } else if pair is .Some(other) && parent_item == other {
+            let at = Option.Some(cell.row)
+            while at is .Some(row) {
+                if pages.contains(row) { fail .Cycle }
+                at = parent_row(w, parent_item, row)
+            }
+        }
+    }
+}
+
+/// Puts `row` in the lists, under `property`, of the pages that are only in `new`, and takes it out
+/// of the lists of those only in `old`. Returns the position it had in the list of each page of `old`.
+priv fn Workspace.link_other_side(
+    mut w: Workspace, row: PageId, property: PropertyId, old: [PageId], new: [PageId], positions: [u64]
+) -> Vec<u64> fails { Error } {
+    let single = w.properties.get_view(property) is .Some(p) && p.kind is .Relation { single: true, .. }
+    let was: Set<PageId> = Set.new()
+    for page in old { was.insert(page) }
+    let stays: Set<PageId> = Set.new()
+    if !positions.is_empty() && positions.len() != new.len() { fail .Relation }
+    for i in 0..new.len() {
+        if was.contains(new[i]) {
+            stays.insert(new[i])
+            continue
+        }
+        let count = if w.values.get_view(Cell { row: new[i], property }) is .Some(.Relation(rows)) { rows.len() } else { 0 }
+        if single && count > 0 || !positions.is_empty() && positions[i] > count { fail .Relation }
+    }
+
+    let old_positions: Vec<u64> = []
+    for page in old {
+        let cell = Cell { row: page, property }
+        let at = if w.values.get_view(cell) is .Some(.Relation(rows)) { rows.index_of(row) ?? 0 } else { 0 }
+        old_positions.push(at)
+        if !stays.contains(page) { w.edit_relation(cell) { mut rows => let _ = rows.try_remove(at) } }
+    }
+    for i in 0..new.len() {
+        if was.contains(new[i]) { continue }
+        w.edit_relation(Cell { row: new[i], property }) { mut rows =>
+            rows.push(row)
+            if !positions.is_empty() {
+                // Moves the row from the end to its position.
+                let at = rows.len() - 1
+                while at > positions[i] {
+                    rows.swap(at, at - 1)
+                    at -= 1
+                }
+            }
+        }
+    }
+    old_positions
+}
+
+/// Changes the list of a relation in place, since a page can have thousands of rows.
+priv fn Workspace.edit_relation(mut w: Workspace, cell: Cell, edit: |mut Vec<PageId>| -> ()) {
+    let pages: Vec<PageId> = []
+    if w.values.remove(cell) is .Some(.Relation(current)) { pages = move current }
+    edit(mut pages)
+    if !pages.is_empty() { w.values.insert(cell, .Relation(move pages)) }
+}
+
+priv fn Workspace.check_view_order(w: Workspace, view: View) fails { Error } {
+    for v in w.views.values_view() {
+        if v.id != view.id && v.block == view.block && v.order == view.order { fail .OrderTaken }
     }
 }
 
@@ -245,18 +554,10 @@ priv fn Workspace.check_new_blocks(w: Workspace, blocks: [Block]) fails { Error 
     }
 }
 
-/// Checks what the block shows. A `PageLink` may point to a page that doesn't exist, like a
-/// mention in a text.
+/// Checks what the block shows, and that no other block shows the same child page.
 priv fn Workspace.check_target(w: Workspace, block: Block) fails { Error } {
-    match block.kind {
-        .Subpage(page) => {
-            if w.page(page)?.parent != .Page(block.page) { fail .Subpage }
-            if w.subpage_block(page) is .Some(other) && other != block.id { fail .Subpage }
-        }
-        // A workspace has no databases to show.
-        .Database { .. } => fail .NotFound
-        _ => {}
-    }
+    check_shown(w, block)?
+    if block.kind is .Subpage(page) && w.subpage_block(page) is .Some(other) && other != block.id { fail .Subpage }
 }
 
 /// Refuses to take the last `Column` out of its `Columns`.

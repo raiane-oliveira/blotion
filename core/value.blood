@@ -27,6 +27,10 @@ pub enum Computed {
     List { items: Vec<Computed> }
 }
 
+/// The place of a value: a row and a property of its database.
+@derive(Copy, Eq, Hash, Show)
+pub struct Cell { pub row: PageId, pub property: PropertyId }
+
 /// The value of a property in a row, with one variant for each kind of property except `Button`,
 /// which has none. A property without a value has no `Value`.
 ///
@@ -67,7 +71,10 @@ pub fn Value.check(v: Value) fails { Error } {
         .Date(when) => when.check()?
         .Url(text) | .Email(text) | .Phone(text) | .CreatedBy(text) | .LastEditedBy(text) => check_required(text)?
         .Files(files) => for f in files { check_required(f.name)? }
-        .Relation(pages) => check_unique(pages)?
+        .Relation(pages) => {
+            let seen: Set<PageId> = Set.with_capacity(pages.len())
+            for page in pages { if !seen.insert(page) { fail .Duplicate } }
+        }
         .Rollup(result) | .Formula(result) => result.check()?
         .Person(names) => {
             for name in names { check_required(name)? }
@@ -81,6 +88,19 @@ pub fn Value.check(v: Value) fails { Error } {
             }
         }
         .Select(_) | .Status(_) | .Checkbox(_) | .CreatedTime(_) | .LastEditedTime(_) | .Id(_) => {}
+    }
+}
+
+/// Whether the value says the same as having none.
+priv fn is_empty_value(v: Value) -> bool {
+    match v {
+        .Text(text) => text.text.is_empty()
+        .MultiSelect(choices) => choices.is_empty()
+        .Files(files) => files.is_empty()
+        .Relation(pages) => pages.is_empty()
+        .Person(names) => names.is_empty()
+        .Place { text, coordinates } => text.is_empty() && coordinates.is_none()
+        _ => false
     }
 }
 

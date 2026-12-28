@@ -78,8 +78,9 @@ pub enum PropertyKind {
     LastEditedTime
     CreatedBy
     LastEditedBy
-    /// A number given to each new row, shown after `prefix`.
-    Id { prefix: str }
+    /// A number given to each new row, shown after `prefix`. `next` is the number of the next row;
+    /// keeping it avoids a search over every row, and the number of an erased row isn't given again.
+    Id { prefix: str, next: u64 = 1 }
     /// `pair` is the property on the other side of a two-way relation.
     Relation { database: DatabaseId, single: bool, pair: Option<PropertyId> }
     /// Reads `property` in the rows of `relation`; without a calculation, lists the values.
@@ -116,7 +117,7 @@ pub fn Property.check(p: Property) fails { Error } {
             check_choices(doing, mut seen)?
             check_choices(done, mut seen)?
         }
-        .Id(prefix) => check_text(prefix)?
+        .Id { prefix, .. } => check_text(prefix)?
         .Formula(source) => check_text(source)?
         .Button { label, actions } => {
             check_text(label)?

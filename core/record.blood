@@ -1,0 +1,414 @@
+namespace core
+
+/// Names one of the records that a `Workspace` is made of.
+@derive(Copy, Eq, Hash, Show)
+pub enum RecordId {
+    Page { page: PageId }
+    Block { block: BlockId }
+    Database { database: DatabaseId }
+    Property { property: PropertyId }
+    Value { cell: Cell }
+    View { view: ViewId }
+}
+
+@derive(Eq)
+pub enum Record {
+    Page { page: Page }
+    Block { block: Block }
+    Database { database: Database }
+    Property { property: Property }
+    Value { cell: Cell, value: Value }
+    View { view: View }
+}
+
+pub fn Record.id(r: Record) -> RecordId {
+    match r {
+        .Page(page) => .Page(page.id)
+        .Block(block) => .Block(block.id)
+        .Database(database) => .Database(database.id)
+        .Property(property) => .Property(property.id)
+        .Value { cell, .. } => .Value(cell)
+        .View(view) => .View(view.id)
+    }
+}
+
+/// The current content of a record, or `.None` if it doesn't exist.
+pub fn Workspace.record(w: Workspace, id: RecordId) -> Option<Record> {
+    match id {
+        .Page(page) => w.pages.get_cloned(page).map() { move p => Record.Page(move p) }
+        .Block(block) => w.blocks.get_cloned(block).map() { move b => Record.Block(move b) }
+        .Database(database) => w.databases.get_cloned(database).map() { move d => Record.Database(move d) }
+        .Property(property) => w.properties.get_cloned(property).map() { move p => Record.Property(move p) }
+        .Value(cell) => w.values.get_cloned(cell).map() { move v => Record.Value { cell, value: move v } }
+        .View(view) => w.views.get_cloned(view).map() { move v => Record.View(move v) }
+    }
+}
+
+/// `SetRecords`, applied.
+priv fn set_records(mut w: Workspace, move write: Vec<Record>, move erase: Vec<RecordId>) -> Operation fails { Error } {
+    let seen: Set<RecordId> = Set.new()
+    let old: Vec<Record> = []
+    let new: Vec<RecordId> = []
+    for record in write {
+        let id = record.id()
+        if !seen.insert(id) { fail .Duplicate }
+        if w.record(id) is .Some(before) { old.push(move before) } else { new.push(id) }
+    }
+    for id in erase {
+        if !seen.insert(id) { fail .Duplicate }
+        let .Some(before) = w.record(id) else { fail .NotFound }
+        old.push(move before)
+    }
+
+    let after = w.clone()
+    for id in erase {
+        match id {
+            .Page(page) => { after.pages.remove(page) }
+            .Block(block) => { after.blocks.remove(block) }
+            .Database(database) => { after.databases.remove(database) }
+            .Property(property) => { after.properties.remove(property) }
+            .Value(cell) => { after.values.remove(cell) }
+            .View(view) => { after.views.remove(view) }
+        }
+    }
+    for record in move write {
+        match move record {
+            .Page(page) => after.pages.insert(page.id, move page)
+            .Block(block) => after.blocks.insert(block.id, move block)
+            .Database(database) => after.databases.insert(database.id, move database)
+            .Property(property) => after.properties.insert(property.id, move property)
+            .Value { cell, value } => after.values.insert(cell, move value)
+            .View(view) => after.views.insert(view.id, move view)
+        }
+    }
+    after.page_orders = Map.new()
+    for p in after.pages.values_view() {
+        if !add_page_order(mut after.page_orders, p.parent, p.order) { fail .OrderTaken }
+    }
+    check_workspace(after)?
+    w = move after
+    .SetRecords { write: move old, erase: move new }
+}
+
+/// Whether the key was free.
+priv fn add_page_order(mut orders: Map<Parent, Set<OrderKey>>, parent: Parent, order: OrderKey) -> bool {
+    let free = false
+    let i = orders.ensure_default(parent)
+    orders.with_value_mut(i) { mut keys => free = keys.insert(order.clone()) }
+    free
+}
+
+/// Checks every rule of a `Workspace` except the order keys of the pages, in time proportional to
+/// its size.
+priv fn check_workspace(w: Workspace) fails { Error } {
+    for d in w.databases.values_view() {
+        d.check()?
+        if !w.pages.contains(d.page) { fail .NotFound }
+    }
+    for p in w.pages.values_view() {
+        p.check()?
+        match p.parent {
+            .Root => {}
+            .Page(page) => if !w.pages.contains(page) { fail .NotFound }
+            .Database(database) => if !w.databases.contains(database) { fail .NotFound }
+        }
+    }
+    check_acyclic(w.pages.keys_view()) { page => page_above(w, page) }?
+    check_blocks(w)?
+    check_properties(w)?
+    check_values(w)?
+
+    let orders: Set<(BlockId, OrderKey)> = Set.new()
+    for v in w.views.values_view() {
+        check_view(w, v)?
+        if !orders.insert((v.block, v.order.clone())) { fail .OrderTaken }
+    }
+}
+
+priv fn check_acyclic<T: std.Copy + std.Eq + std.Hash>(items: [T], above: |T| -> Option<T>) fails { Error } {
+    // Which item's walk reached each one first: only a walk that meets itself is a cycle.
+    let reached: Map<T, u64> = Map.new()
+    for i in 0..items.len() {
+        let at = Option.Some(items[i])
+        while at is .Some(id) {
+            if reached.get_cloned(id) is .Some(walk) {
+                if walk == i { fail .Cycle }
+                break
+            }
+            reached.insert(id, i)
+            at = above(id)
+        }
+    }
+}
+
+/// The page that holds this one, directly or through the database it is a row of.
+priv fn page_above(w: Workspace, page: PageId) -> Option<PageId> {
+    let .Some(p) = w.pages.get_view(page) else { return .None }
+    match p.parent {
+        .Root => .None
+        .Page(above) => .Some(above)
+        .Database(database) => if w.databases.get_view(database) is .Some(d) { .Some(d.page) } else { .None }
+    }
+}
+
+priv fn check_blocks(w: Workspace) fails { Error } {
+    let blocks = w.blocks.values_view()
+    let orders: Set<(PageId, Option<BlockId>, OrderKey)> = Set.new()
+    let with_column: Set<BlockId> = Set.new()
+    let subpages: Set<PageId> = Set.new()
+    for b in blocks {
+        b.check()?
+        if !w.pages.contains(b.page) { fail .NotFound }
+        check_shown(w, b)?
+        if b.kind is .Subpage(page) && !subpages.insert(page) { fail .Subpage }
+        let in_columns = false
+        if b.parent is .Some(id) {
+            let .Some(above) = w.blocks.get_view(id) else { fail .NotFound }
+            if above.page != b.page { fail .NotFound }
+            in_columns = above.kind is .Columns
+            if in_columns { with_column.insert(id) }
+        }
+        if (b.kind is .Column(_)) != in_columns { fail .Columns }
+        if !orders.insert((b.page, b.parent, b.order.clone())) { fail .OrderTaken }
+    }
+    for b in blocks {
+        if b.kind is .Columns && !with_column.contains(b.id) { fail .Columns }
+    }
+    check_acyclic(w.blocks.keys_view()) { id =>
+        if w.blocks.get_view(id) is .Some(b) { b.parent } else { .None }
+    }?
+}
+
+/// Checks that what the block shows exists and can be there. A `PageLink` may point to a page that
+/// doesn't exist, like a mention in a text.
+priv fn check_shown(w: Workspace, block: Block) fails { Error } {
+    match block.kind {
+        .Subpage(id) => {
+            let .Some(page) = w.pages.get_view(id) else { fail .NotFound }
+            if page.parent != .Page(block.page) { fail .Subpage }
+        }
+        .Database { database, .. } => if !w.databases.contains(database) { fail .NotFound }
+        _ => {}
+    }
+}
+
+priv fn check_properties(w: Workspace) fails { Error } {
+    let titled: Set<DatabaseId> = Set.new()
+    let orders: Set<(DatabaseId, OrderKey)> = Set.new()
+    for p in w.properties.values_view() {
+        p.check()?
+        if !w.databases.contains(p.database) { fail .NotFound }
+        if !orders.insert((p.database, p.order.clone())) { fail .OrderTaken }
+        if p.kind is .Title && !titled.insert(p.database) { fail .Title }
+        check_property_references(w, p)?
+    }
+    for id in w.databases.keys_view() {
+        if !titled.contains(id) { fail .Title }
+    }
+    check_acyclic(w.properties.keys_view()) { id =>
+        if w.properties.get_view(id) is .Some(p) && p.kind is .Rollup { property, .. } { .Some(property) } else { .None }
+    }?
+}
+
+priv fn check_property_references(w: Workspace, p: Property) fails { Error } {
+    match p.kind {
+        .Relation { database, pair, .. } => {
+            if !w.databases.contains(database) { fail .NotFound }
+            if pair is .Some(id) {
+                let .Some(other) = w.properties.get_view(id) else { fail .NotFound }
+                let .Relation { database: back, pair: .Some(of), .. } = other.kind else { fail .Relation }
+                if other.database != database || back != p.database || of != p.id || id == p.id { fail .Relation }
+            }
+        }
+        .Rollup { relation, property, .. } => {
+            let .Some(through) = w.properties.get_view(relation) else { fail .NotFound }
+            let .Some(read) = w.properties.get_view(property) else { fail .NotFound }
+            let .Relation { database, .. } = through.kind else { fail .NotFound }
+            if through.database != p.database || read.database != database { fail .NotFound }
+        }
+        .Button { actions, .. } => for action in actions {
+            match action {
+                .SetValue { property, value } => {
+                    let .Some(target) = w.properties.get_view(property) else { fail .NotFound }
+                    if target.database != p.database { fail .NotFound }
+                    if !is_writable(target.kind) { fail .ReadOnly }
+                    if value is .Some(v) {
+                        check_value(w, target, v)?
+                        if is_empty_value(v) { fail .Value }
+                    }
+                }
+                .AddRow(database) => if !w.databases.contains(database) { fail .NotFound }
+                .OpenPage(page) => if !w.pages.contains(page) { fail .NotFound }
+                .OpenUrl(_) => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_values(w: Workspace) fails { Error } {
+    // Looking for the row in the list of each page would be quadratic when many rows share a page.
+    let links: Set<(PropertyId, PageId, PageId)> = Set.new()
+    let cells = w.values.keys_view()
+    let values = w.values.values_view()
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        let value = values[i]
+        let .Some(property) = w.properties.get_view(cell.property) else { fail .NotFound }
+        let .Some(row) = w.pages.get_view(cell.row) else { fail .NotFound }
+        if row.parent != .Database(property.database) { fail .NotFound }
+        if property.kind is .Id { .. } {
+            if !(value is .Id(_)) { fail .Value }
+        } else {
+            if !is_writable(property.kind) { fail .ReadOnly }
+            check_value(w, property, value)?
+            if is_empty_value(value) { fail .Value }
+        }
+        if property.kind is .Relation { pair: .Some(_), .. } && value is .Relation(pages) {
+            for page in pages { links.insert((cell.property, cell.row, page)) }
+        }
+    }
+    for link in links.items_view() {
+        let (id, row, page) = link
+        if w.properties.get_view(id) is .Some(p) && p.kind is .Relation { pair: .Some(pair), .. } {
+            if !links.contains((pair, page, row)) { fail .Relation }
+        }
+    }
+    for p in w.properties.values_view() {
+        let .Id { next, .. } = p.kind else { continue }
+        let numbers: Set<u64> = Set.new()
+        for page in w.pages.values_view() {
+            if page.parent != .Database(p.database) { continue }
+            let .Some(.Id(number)) = w.values.get_view(Cell { row: page.id, property: p.id }) else { fail .NotFound }
+            if number == 0 || number >= next { fail .Number }
+            if !numbers.insert(number) { fail .Duplicate }
+        }
+    }
+}
+
+priv fn is_writable(kind: PropertyKind) -> bool {
+    match kind {
+        .Title | .CreatedTime | .LastEditedTime | .CreatedBy | .LastEditedBy
+            | .Id { .. } | .Rollup { .. } | .Formula(_) | .Button { .. } => false
+        _ => true
+    }
+}
+
+/// Checks a value to be stored in a writable property.
+priv fn check_value(w: Workspace, property: Property, value: Value) fails { Error } {
+    value.check()?
+    let fits = match property.kind {
+        .Text => value is .Text(_)
+        .Number { .. } => value is .Number(_)
+        .Select(_) => value is .Select(_)
+        .MultiSelect(_) => value is .MultiSelect(_)
+        .Status { .. } => value is .Status(_)
+        .Date => value is .Date(_)
+        .Checkbox => value is .Checkbox(_)
+        .Url => value is .Url(_)
+        .Email => value is .Email(_)
+        .Phone => value is .Phone(_)
+        .Files => value is .Files(_)
+        .Relation { .. } => value is .Relation(_)
+        .Person => value is .Person(_)
+        .Place => value is .Place { .. }
+        _ => false
+    }
+    if !fits { fail .Value }
+    if property.kind is .Relation { single: true, .. } && value is .Relation(pages) && pages.len() > 1 { fail .Relation }
+    check_value_references(w, property, value)?
+}
+
+/// Checks the options and the rows named by a value stored in `property` or compared with it.
+priv fn check_value_references(w: Workspace, property: Property, value: Value) fails { Error } {
+    match value {
+        .Select(choice) | .Status(choice) => if !choice_ids(property.kind).contains(choice) { fail .NotFound }
+        .MultiSelect(choices) => {
+            let known = choice_ids(property.kind)
+            for choice in choices { if !known.contains(choice) { fail .NotFound } }
+        }
+        .Relation(pages) => {
+            let .Relation { database, .. } = property.kind else { fail .NotFound }
+            for id in pages {
+                let .Some(page) = w.pages.get_view(id) else { fail .NotFound }
+                if page.parent != .Database(database) { fail .NotFound }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn choice_ids(kind: PropertyKind) -> Vec<ChoiceId> {
+    match kind {
+        .Select(choices) | .MultiSelect(choices) => [c.id for c in choices]
+        .Status { todo, doing, done } => {
+            let ids = [c.id for c in todo]
+            for c in doing { ids.push(c.id) }
+            for c in done { ids.push(c.id) }
+            ids
+        }
+        _ => []
+    }
+}
+
+/// Checks a view on its own, without the order key.
+priv fn check_view(w: Workspace, v: View) fails { Error } {
+    v.check()?
+    if !w.databases.contains(v.database) { fail .NotFound }
+    let .Some(block) = w.blocks.get_view(v.block) else { fail .NotFound }
+    let .Database { database, .. } = block.kind else { fail .NotFound }
+    if database != v.database { fail .NotFound }
+
+    check_filter_references(w, v, v.filter)?
+    for s in v.sorts { view_property(w, v, s.property)? }
+    if v.group is .Some(group) { check_grouping_references(w, v, group)? }
+    if v.subgroup is .Some(group) { check_grouping_references(w, v, group)? }
+    for rule in v.colors {
+        check_filter_references(w, v, rule.filter)?
+        if rule.target is .Cell(property) { view_property(w, v, property)? }
+    }
+    for p in v.properties { view_property(w, v, p.property)? }
+    if v.preview is .Files(property) { view_property(w, v, property)? }
+    if v.parent_item is .Some(id) {
+        let .Relation { database: target, single: true, .. } = view_property(w, v, id)?.kind else { fail .Relation }
+        if target != v.database { fail .Relation }
+        check_acyclic(w.pages.keys_view()) { row => parent_row(w, id, row) }?
+    }
+}
+
+priv fn view_property(w: Workspace, v: View, id: PropertyId) -> view Property fails { Error } {
+    let .Some(property) = w.properties.get_view(id) else { fail .NotFound }
+    if property.database != v.database { fail .NotFound }
+    property
+}
+
+/// The row that `row` is under, when `property` is a `parent_item`.
+priv fn parent_row(w: Workspace, property: PropertyId, row: PageId) -> Option<PageId> {
+    if w.values.get_view(Cell { row, property }) is .Some(.Relation(pages)) { pages.get_cloned(0) } else { .None }
+}
+
+priv fn check_filter_references(w: Workspace, v: View, filter: Filter) fails { Error } {
+    match filter {
+        .All(filters) | .Any(filters) => for inner in filters { check_filter_references(w, v, inner)? }
+        .Rule { property: id, condition } => {
+            let property = view_property(w, v, id)?
+            match condition {
+                .Is(value) | .IsNot(value) | .Contains(value) | .NotContains(value)
+                    | .Less(value) | .AtMost(value) | .Greater(value) | .AtLeast(value) =>
+                    check_value_references(w, property, value)?
+                .Empty | .NotEmpty | .StartsWith(_) | .EndsWith(_) | .Within(_) => {}
+            }
+        }
+    }
+}
+
+priv fn check_grouping_references(w: Workspace, v: View, grouping: Grouping) fails { Error } {
+    let property = view_property(w, v, grouping.property)?
+    for state in grouping.groups {
+        match state.key {
+            .Choice(choice) => check_value_references(w, property, .Select(choice))?
+            .Page(page) => check_value_references(w, property, .Relation([page]))?
+            _ => {}
+        }
+    }
+}
