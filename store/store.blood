@@ -1,5 +1,99 @@
 namespace store
 
-pub fn label() -> str {
-    "${core.app_name()} store"
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The database comes from a newer version of the app.
+    Newer { version: i64 }
+    /// The database isn't at the current schema: `prepare` has to run first.
+    NotPrepared
+}
+
+/// Creates the database at `path`, or brings it to the current schema. Each migration is one
+/// transaction, so a failure leaves the database at the last version that was complete.
+pub fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+    let version = file_version(path)?
+    if version > latest_version() { fail .Newer(version) }
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        let _ = sql.migrate(migrations())?
+    }
+}
+
+/// The session on a prepared database: `provide { sql.sqlite.Open(path, .{}), store.Durable }`.
+///
+/// `synchronous` belongs to the connection, and after a disk error the pool replaces the connection
+/// by one at `NORMAL`, without notice. So everything that can commit sets `FULL` first. That
+/// includes `Query`, because SQLite also runs an `INSERT` sent as one.
+///
+/// A transaction that fails is never half written, but when it's the commit that fails, all of it
+/// may be in the database. A retry has to accept finding its own writes there.
+pub layer Durable: sql.Db needs { sql.Db, sql.sqlite.Sqlite } fails { Error, sql.Error } {
+    let _prepared: () = check_prepared()?
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        sql.Db.begin(mode)?
+    }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if tx is .Auto { sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")? }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if tx is .Auto { sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")? }
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        sql.Db.exec_script(s)?
+    }
+    ..
+}
+
+/// The pages outside the trash that have every word of `text`, best match first. Accents and case
+/// don't matter, and each word also matches the start of a longer one.
+pub fn search(text: str) -> Vec<core.PageId> needs { sql.Db } fails { sql.Error } {
+    let words = [w.clone() for w in text.split(" ") if !w.is_empty()]
+    if words.is_empty() { return [] }
+    // Quotes keep FTS5 from reading the text as its query language.
+    let query = std.text.join(["\"${w.replace("\"", "\"\"")}\"*" for w in words], " ")
+    let ids = sql.column<str>(sql"""
+        SELECT page.id FROM page_fts JOIN page ON page.key = page_fts.rowid
+        WHERE page_fts MATCH $query AND page.deleted_at IS NULL
+        ORDER BY bm25(page_fts)
+        """)?
+    try { [core.PageId { uuid: std.Uuid.parse(id)? } for id in ids] } catch { std.Malformed { .. } => fail .Decode }
+}
+
+priv fn latest_version() -> i64 {
+    let all = migrations()
+    all[all.len() - 1].version
+}
+
+/// 0 when there is no database yet. It reads through a read-only connection because
+/// `sql.sqlite.Open` converts the journal and merges a pending WAL, which would change a database
+/// that has to be refused.
+priv fn file_version(path: str) -> i64 needs { std.sys.Fs } fails { sql.Error } {
+    try {
+        if !std.sys.Fs.exists(path)? { return 0 }
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let table = db.query("SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations'")?
+        if table.is_empty() { return 0 }
+        let version = db.query("SELECT coalesce(max(version), 0) FROM schema_migrations")?
+        version.rows[0].vals[0].as_i64() ?? 0
+    } catch {
+        bsqlite.Error.Busy => fail .Busy
+        _ => fail .Connection
+    }
+}
+
+priv fn check_prepared() needs { sql.Db } fails { Error, sql.Error } {
+    let version = try {
+        sql"SELECT max(version) FROM schema_migrations".scalar_opt<i64>()?
+    } catch {
+        // There is no such table.
+        sql.Error.NotFound => .None
+        _ => ?
+    }
+    if version != .Some(latest_version()) { fail .NotPrepared }
 }

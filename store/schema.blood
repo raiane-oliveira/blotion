@@ -1,0 +1,104 @@
+namespace store
+
+/// Each entry runs once, in its own transaction. Databases in use record its checksum, so an entry
+/// never changes: a new version of the schema is a new entry.
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "create_schema",
+            up: """
+                CREATE TABLE page(
+                    -- Names the page in page_fts. The implicit rowid could change in a VACUUM.
+                    key INTEGER PRIMARY KEY,
+                    id TEXT NOT NULL UNIQUE,
+                    parent_page_id TEXT REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+                    database_id TEXT REFERENCES database(id) DEFERRABLE INITIALLY DEFERRED,
+                    order_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    icon TEXT,
+                    cover TEXT,
+                    font TEXT NOT NULL,
+                    width TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    edited_at INTEGER NOT NULL,
+                    deleted_at INTEGER,
+                    CHECK (parent_page_id IS NULL OR database_id IS NULL)
+                ) STRICT;
+                CREATE INDEX page_by_parent ON page(parent_page_id, order_key);
+                CREATE INDEX page_by_database ON page(database_id, order_key);
+
+                CREATE TABLE block(
+                    id TEXT NOT NULL PRIMARY KEY,
+                    page_id TEXT NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+                    parent_id TEXT REFERENCES block(id) DEFERRABLE INITIALLY DEFERRED,
+                    order_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    marks TEXT NOT NULL,
+                    attributes TEXT NOT NULL
+                ) STRICT;
+                CREATE INDEX block_by_page ON block(page_id, parent_id, order_key);
+                CREATE INDEX block_by_parent ON block(parent_id);
+
+                CREATE TABLE database(
+                    id TEXT NOT NULL PRIMARY KEY,
+                    page_id TEXT NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+                    title TEXT NOT NULL,
+                    icon TEXT
+                ) STRICT;
+                CREATE INDEX database_by_page ON database(page_id);
+
+                CREATE TABLE property(
+                    id TEXT NOT NULL PRIMARY KEY,
+                    database_id TEXT NOT NULL REFERENCES database(id) DEFERRABLE INITIALLY DEFERRED,
+                    order_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    config TEXT NOT NULL
+                ) STRICT;
+                CREATE INDEX property_by_database ON property(database_id, order_key);
+
+                CREATE TABLE value(
+                    row_id TEXT NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+                    property_id TEXT NOT NULL REFERENCES property(id) DEFERRABLE INITIALLY DEFERRED,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (row_id, property_id)
+                ) STRICT;
+                CREATE INDEX value_by_property ON value(property_id);
+
+                CREATE TABLE relation(
+                    property_id TEXT NOT NULL REFERENCES property(id) DEFERRABLE INITIALLY DEFERRED,
+                    source_id TEXT NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+                    target_id TEXT NOT NULL REFERENCES page(id) DEFERRABLE INITIALLY DEFERRED,
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY (property_id, source_id, target_id)
+                ) STRICT;
+                CREATE INDEX relation_by_source ON relation(source_id);
+                CREATE INDEX relation_by_target ON relation(target_id);
+
+                CREATE TABLE "view"(
+                    id TEXT NOT NULL PRIMARY KEY,
+                    database_id TEXT NOT NULL REFERENCES database(id) DEFERRABLE INITIALLY DEFERRED,
+                    block_id TEXT NOT NULL REFERENCES block(id) DEFERRABLE INITIALLY DEFERRED,
+                    order_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    config TEXT NOT NULL
+                ) STRICT;
+                CREATE INDEX view_by_block ON "view"(block_id, order_key);
+                CREATE INDEX view_by_database ON "view"(database_id);
+
+                CREATE TABLE asset(
+                    hash TEXT NOT NULL PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL
+                ) STRICT;
+
+                CREATE VIRTUAL TABLE page_fts USING fts5(
+                    title, body, tokenize='unicode61 remove_diacritics 2'
+                );
+                """,
+        },
+    ]
+}
