@@ -98,7 +98,7 @@ pub fn draw(t: Table, mut v: ui.View<interaction.Msg>, size: ui.Size) {
     }
     v.on_input { move e =>
         if e.kind is .Wheel { dx, dy, .. } {
-            if e.mods.shift { .Send(.ScrollTable { dx: dy, dy: 0.0, size }) } else { .Send(.ScrollTable { dx, dy, size }) }
+            if e.mods.shift { .Send(.ScrollTable { dx: dx + dy, dy: 0.0, size }) } else { .Send(.ScrollTable { dx, dy, size }) }
         } else { .Pass }
     }
 }

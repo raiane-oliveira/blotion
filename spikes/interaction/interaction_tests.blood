@@ -164,6 +164,17 @@ test "the wheel scrolls rows, and with Shift it scrolls columns" {
     }
 }
 
+test "the horizontal wheel scrolls columns, with or without Shift" {
+    provide { ui.WindowHost } {
+        let b = bench(true)
+        b.send(ui.engine.EV_MOVE, 0, 500.0, 300.0)
+        b.send(ui.engine.EV_SCROLL, 0, -72.0, 0.0)
+        assert b.s.table.x == 72.0 && b.s.table.y == 0.0
+        b.send(ui.engine.EV_SCROLL, ui.engine.mac_mod_bits(ui.Mods { shift: true }), -24.0, 0.0)
+        assert b.s.table.x == 96.0 && b.s.table.y == 0.0
+    }
+}
+
 test "the bar drags the columns from one end to the other" {
     provide { ui.WindowHost } {
         let b = bench(true)
