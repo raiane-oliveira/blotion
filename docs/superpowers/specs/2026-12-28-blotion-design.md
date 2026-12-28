@@ -152,7 +152,7 @@ evento -> Msg -> Operação -> core aplica -> store grava em transação
 |---|---|
 | `page` | título, ícone, capa, fonte, largura, pai, ordem, `database_id` quando é linha, datas, exclusão |
 | `block` | página, bloco pai, ordem, tipo, texto, marcas e atributos |
-| `database` | título, ícone, página hospedeira |
+| `database` | título, ícone, página hospedeira, exclusão |
 | `property` | database, nome, tipo, configuração, ordem |
 | `value` | linha, propriedade, valor tipado em JSON |
 | `relation` | propriedade, origem, destino, ordem |
