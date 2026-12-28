@@ -1,0 +1,269 @@
+namespace core
+
+/// Everything the user has, in memory. `Workspace.apply` keeps these rules, so change a workspace
+/// only through it:
+/// - parents exist, and no page or block is inside itself;
+/// - siblings have different order keys, counting the pages in the trash;
+/// - a `Column` is always directly inside a `Columns`, which has one or more and nothing else;
+/// - a `Subpage` block is in the parent of its page, and each page has at most one.
+@derive(Eq)
+pub struct Workspace {
+    pub pages: Map<PageId, Page> = Map.new()
+    pub blocks: Map<BlockId, Block> = Map.new()
+}
+
+/// Whether the page or one of the pages above it was deleted.
+pub fn Workspace.in_trash(w: Workspace, page: PageId) -> bool {
+    let at = page
+    while w.pages.get_view(at) is .Some(p) {
+        if p.deleted_at.is_some() { return true }
+        let .Page(above) = p.parent else { return false }
+        at = above
+    }
+    false
+}
+
+/// Applies `operation` and returns the one that undoes it, `edited_at` included. A failure leaves
+/// the workspace as it was.
+pub fn Workspace.apply(mut w: Workspace, move operation: Operation) -> Operation fails { Error } {
+    match move operation {
+        .CreatePage(page) => {
+            page.check()?
+            let id = page.id
+            if w.pages.contains(id) { fail .IdTaken }
+            w.check_page_place(id, page.parent, page.order)?
+            w.pages.insert(id, move page)
+            .RemovePage(id)
+        }
+        .RemovePage(id) => {
+            let removed = w.page(id)?.to_owned()
+            for p in w.pages.values_view() {
+                if p.parent == .Page(id) { fail .PageInUse }
+            }
+            for b in w.blocks.values_view() {
+                if b.page == id { fail .PageInUse }
+            }
+            if w.subpage_block(id).is_some() { fail .PageInUse }
+            w.pages.remove(id)
+            .CreatePage(move removed)
+        }
+        .EditPage { page: id, edit, at } => {
+            let page = w.page(id)?.to_owned()
+            let before: PageEdit = match move edit {
+                .Title(title) => .Title(std.mem.replace(mut page.title, move title))
+                .Icon(icon) => .Icon(std.mem.replace(mut page.icon, move icon))
+                .Cover(cover) => .Cover(std.mem.replace(mut page.cover, move cover))
+                .Font(font) => .Font(std.mem.replace(mut page.font, font))
+                .Width(width) => .Width(std.mem.replace(mut page.width, width))
+            }
+            page.check()?
+            let edited_at = std.mem.replace(mut page.edited_at, at)
+            w.pages.insert(id, move page)
+            .EditPage { page: id, edit: move before, at: edited_at }
+        }
+        .MovePage { page: id, parent, order } => {
+            let page = w.page(id)?.to_owned()
+            w.check_page_place(id, parent, order)?
+            if parent != page.parent && w.subpage_block(id).is_some() { fail .Subpage }
+            let old_parent = std.mem.replace(mut page.parent, parent)
+            let old_order = std.mem.replace(mut page.order, move order)
+            w.pages.insert(id, move page)
+            .MovePage { page: id, parent: old_parent, order: move old_order }
+        }
+        .DeletePage { page: id, at } => {
+            let page = w.page(id)?.to_owned()
+            if page.deleted_at.is_some() { fail .Trash }
+            page.deleted_at = .Some(at)
+            w.pages.insert(id, move page)
+            .RestorePage(id)
+        }
+        .RestorePage(id) => {
+            let page = w.page(id)?.to_owned()
+            let .Some(at) = page.deleted_at else { fail .Trash }
+            page.deleted_at = .None
+            w.pages.insert(id, move page)
+            .DeletePage { page: id, at }
+        }
+        .CreateBlock { block, inside, at } => {
+            w.page(block.page)?
+            w.check_block_place(block, block.parent, block.order)?
+            let (id, page) = (block.id, block.page)
+            let blocks: Vec<Block> = [move block]
+            blocks.append_move(move inside)
+            w.check_new_blocks(blocks)?
+            for b in move blocks { w.blocks.insert(b.id, move b) }
+            .DeleteBlock { block: id, at: w.set_edited_at(page, at) }
+        }
+        .EditBlock { block: id, edit, at } => {
+            let block = w.block(id)?.to_owned()
+            let before: BlockEdit = match move edit {
+                .Text(text) => .Text(std.mem.replace(mut block.text, move text))
+                .Kind(kind) => {
+                    if (kind is .Columns) != (block.kind is .Columns) { fail .Columns }
+                    if (kind is .Column(_)) != (block.kind is .Column(_)) { fail .Columns }
+                    let old = std.mem.replace(mut block.kind, move kind)
+                    w.check_target(block)?
+                    .Kind(move old)
+                }
+                .Color(color) => .Color(std.mem.replace(mut block.color, color))
+                .Background(color) => .Background(std.mem.replace(mut block.background, color))
+            }
+            block.check()?
+            let page = block.page
+            w.blocks.insert(id, move block)
+            .EditBlock { block: id, edit: move before, at: w.set_edited_at(page, at) }
+        }
+        .MoveBlock { block: id, parent, order, at } => {
+            let block = w.block(id)?.to_owned()
+            w.check_block_place(block, parent, order)?
+            if parent != block.parent { w.check_leaves_column(block)? }
+            let page = block.page
+            let old_parent = std.mem.replace(mut block.parent, parent)
+            let old_order = std.mem.replace(mut block.order, move order)
+            w.blocks.insert(id, move block)
+            .MoveBlock { block: id, parent: old_parent, order: move old_order, at: w.set_edited_at(page, at) }
+        }
+        .DeleteBlock { block: id, at } => {
+            let block = w.block(id)?.to_owned()
+            w.check_leaves_column(block)?
+            let inside = w.descendants(block)
+            w.blocks.remove(id)
+            for b in inside { w.blocks.remove(b.id) }
+            let edited_at = w.set_edited_at(block.page, at)
+            .CreateBlock { block: move block, inside: move inside, at: edited_at }
+        }
+    }
+}
+
+priv fn Workspace.page(w: Workspace, id: PageId) -> view Page fails { Error } {
+    let .Some(page) = w.pages.get_view(id) else { fail .NotFound }
+    page
+}
+
+priv fn Workspace.block(w: Workspace, id: BlockId) -> view Block fails { Error } {
+    let .Some(block) = w.blocks.get_view(id) else { fail .NotFound }
+    block
+}
+
+priv fn Workspace.set_edited_at(mut w: Workspace, page: PageId, at: std.time.Timestamp) -> std.time.Timestamp {
+    let before = at
+    w.pages.modify(page) { mut p => before = std.mem.replace(mut p.edited_at, at) }
+    before
+}
+
+priv fn Workspace.subpage_block(w: Workspace, page: PageId) -> Option<BlockId> {
+    for b in w.blocks.values_view() {
+        if b.kind == .Subpage(page) { return .Some(b.id) }
+    }
+    .None
+}
+
+/// The descendants of `block`, each one after its parent.
+priv fn Workspace.descendants(w: Workspace, block: Block) -> Vec<Block> {
+    let children: Map<BlockId, Vec<BlockId>> = Map.new()
+    for b in w.blocks.values_view() {
+        if b.page == block.page && b.parent is .Some(parent) { children.push_entry(parent, b.id) }
+    }
+    let found: Vec<Block> = []
+    let pending: Vec<BlockId> = [block.id]
+    while (try pending.pop()).ok() is .Some(parent) {
+        if children.get_view(parent) is .Some(ids) {
+            for id in ids {
+                if w.blocks.get_cloned(id) is .Some(b) { found.push(move b) }
+                pending.push(id)
+            }
+        }
+    }
+    found
+}
+
+priv fn Workspace.check_page_place(w: Workspace, id: PageId, parent: Parent, order: OrderKey) fails { Error } {
+    match parent {
+        .Root => {}
+        .Page(page) => {
+            let at = page
+            loop {
+                if at == id { fail .Cycle }
+                let .Page(above) = w.page(at)?.parent else { break }
+                at = above
+            }
+        }
+        // A workspace has no databases for a page to be a row of.
+        .Database(_) => fail .NotFound
+    }
+    for p in w.pages.values_view() {
+        if p.id != id && p.parent == parent && p.order == order { fail .OrderTaken }
+    }
+}
+
+/// Whether `block` can be under `parent`, in the same page.
+priv fn Workspace.check_block_place(w: Workspace, block: Block, parent: Option<BlockId>, order: OrderKey) fails { Error } {
+    let in_columns = false
+    if parent is .Some(id) {
+        let above = w.block(id)?
+        if above.page != block.page { fail .NotFound }
+        in_columns = above.kind is .Columns
+    }
+    let at = parent
+    while at is .Some(id) {
+        if id == block.id { fail .Cycle }
+        at = w.block(id)?.parent
+    }
+    if (block.kind is .Column(_)) != in_columns { fail .Columns }
+    for b in w.blocks.values_view() {
+        if b.id != block.id && b.page == block.page && b.parent == parent && b.order == order { fail .OrderTaken }
+    }
+}
+
+/// Checks a block to be created, in the first position, and its descendants.
+priv fn Workspace.check_new_blocks(w: Workspace, blocks: [Block]) fails { Error } {
+    let indexes: Map<BlockId, u64> = Map.new()
+    let has_column = Vec.filled<bool>(blocks.len(), false)
+    let orders: Set<(BlockId, OrderKey)> = Set.new()
+    let subpages: Set<PageId> = Set.new()
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        b.check()?
+        w.check_target(b)?
+        if b.kind is .Subpage(page) {
+            if !subpages.insert(page) { fail .Subpage }
+        }
+        if w.blocks.contains(b.id) || indexes.contains(b.id) { fail .IdTaken }
+        if i > 0 {
+            let .Some(parent) = b.parent else { fail .NotFound }
+            let .Some(above) = indexes.get_cloned(parent) else { fail .NotFound }
+            if b.page != blocks[0].page { fail .NotFound }
+            let is_column = b.kind is .Column(_)
+            if is_column != (blocks[above].kind is .Columns) { fail .Columns }
+            if is_column { has_column[above] = true }
+            if !orders.insert((parent, b.order.clone())) { fail .OrderTaken }
+        }
+        indexes.insert(b.id, i)
+    }
+    for i in 0..blocks.len() {
+        if blocks[i].kind is .Columns && !has_column[i] { fail .Columns }
+    }
+}
+
+/// Checks what the block shows. A `PageLink` may point to a page that doesn't exist, like a
+/// mention in a text.
+priv fn Workspace.check_target(w: Workspace, block: Block) fails { Error } {
+    match block.kind {
+        .Subpage(page) => {
+            if w.page(page)?.parent != .Page(block.page) { fail .Subpage }
+            if w.subpage_block(page) is .Some(other) && other != block.id { fail .Subpage }
+        }
+        // A workspace has no databases to show.
+        .Database { .. } => fail .NotFound
+        _ => {}
+    }
+}
+
+/// Refuses to take the last `Column` out of its `Columns`.
+priv fn Workspace.check_leaves_column(w: Workspace, block: Block) fails { Error } {
+    if !(block.kind is .Column(_)) { return }
+    for b in w.blocks.values_view() {
+        if b.id != block.id && b.page == block.page && b.parent == block.parent { return }
+    }
+    fail .Columns
+}

@@ -1,0 +1,43 @@
+namespace core
+
+@derive(Eq)
+pub enum PageEdit {
+    Title { title: str }
+    Icon { icon: Option<Icon> }
+    Cover { cover: Option<AssetHash> }
+    Font { font: Font }
+    Width { width: Width }
+}
+
+@derive(Eq)
+pub enum BlockEdit {
+    Text { text: RichText }
+    /// Converts the block, which keeps its text, colors and children. `Columns` and `Column` can't
+    /// be converted to or from other kinds.
+    Kind { kind: BlockKind }
+    Color { color: Option<Color> }
+    Background { background: Option<Color> }
+}
+
+/// A change to a `Workspace`. `at` is the current time: it becomes the `edited_at` of the page
+/// whose fields or blocks change. Moving, deleting and restoring a page don't count as editing it.
+@derive(Eq)
+pub enum Operation {
+    CreatePage { page: Page }
+    /// Erases a page that has no blocks, no child pages and no `Subpage` block.
+    RemovePage { page: PageId }
+    EditPage { page: PageId, edit: PageEdit, at: std.time.Timestamp }
+    /// A page shown by a `Subpage` block only changes parent after that block is deleted.
+    MovePage { page: PageId, parent: Parent, order: OrderKey }
+    /// Puts the page in the trash. Its blocks, its child pages and the blocks that point to it stay
+    /// as they are.
+    DeletePage { page: PageId, at: std.time.Timestamp }
+    RestorePage { page: PageId }
+    /// `inside` has the descendants of `block`, each one after its parent.
+    CreateBlock { block: Block, inside: Vec<Block>, at: std.time.Timestamp }
+    EditBlock { block: BlockId, edit: BlockEdit, at: std.time.Timestamp }
+    /// Moves the block and its descendants within the page.
+    MoveBlock { block: BlockId, parent: Option<BlockId>, order: OrderKey, at: std.time.Timestamp }
+    /// Erases the block and its descendants.
+    DeleteBlock { block: BlockId, at: std.time.Timestamp }
+}

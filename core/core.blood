@@ -40,6 +40,22 @@ pub enum Error {
     /// The same item twice in a list that holds each item once.
     Duplicate
     FilterDepth
+    /// An id that names nothing where it's used.
+    NotFound
+    /// The id of something that already exists.
+    IdTaken
+    /// Another item with the same parent has the same order key.
+    OrderTaken
+    /// An item put inside itself or inside one of its descendants.
+    Cycle
+    /// A `Column` outside a `Columns`, or a `Columns` without a `Column` or with anything else.
+    Columns
+    /// A `Subpage` block away from the parent of its page, or a second one for the same page.
+    Subpage
+    /// Deleting a page that is in the trash, or restoring one that isn't.
+    Trash
+    /// Erasing a page that still has blocks, child pages or a `Subpage` block.
+    PageInUse
 }
 
 @derive(Copy, Eq, Show)
