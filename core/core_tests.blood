@@ -1,0 +1,5 @@
+namespace core
+
+test "app name" {
+    assert app_name() == "Blotion"
+}

@@ -1,0 +1,5 @@
+namespace store
+
+pub fn label() -> str {
+    "${core.app_name()} store"
+}

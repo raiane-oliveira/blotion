@@ -1,0 +1,5 @@
+namespace importer
+
+test "label names the importer package" {
+    assert label() == "Blotion importer"
+}

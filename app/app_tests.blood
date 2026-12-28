@@ -1,0 +1,5 @@
+namespace app
+
+test "banner has name and version" {
+    assert banner() == "Blotion 0.1.0\n"
+}

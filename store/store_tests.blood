@@ -1,0 +1,5 @@
+namespace store
+
+test "label names the store package" {
+    assert label() == "Blotion store"
+}

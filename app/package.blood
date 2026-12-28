@@ -1,0 +1,7 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "core", caps: [] }]
+}
