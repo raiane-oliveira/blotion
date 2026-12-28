@@ -1,10 +1,10 @@
 # Resultado: janela nativa e acentos no Wayland
 
-**Resposta:** sim, um projeto externo abre uma janela nativa com `ui` como dependência `.Blood`, sem copiar `pkg/ui`. Falta confirmar os acentos com o teclado real.
+**Resposta:** sim, um projeto externo abre uma janela nativa com `ui` como dependência `.Blood`, sem copiar `pkg/ui`. Os acentos funcionam com o teclado real.
 
 Ambiente: Blood 0.0.25, Clang 23, wgpu-native 29.0.1.1 em `/usr`, Hyprland 0.57.2.
 
-## Teste manual pendente
+## Teste manual
 
 Na raiz do repositório:
 
@@ -14,7 +14,7 @@ blood run window.main
 
 Clique no campo e digite `ação, você, à, ü`. O texto aparece embaixo do campo e a linha de status muda para `Confere`. O botão `Limpar` apaga tudo.
 
-- [ ] Digitação com o teclado real mostra o texto correto
+- [x] Digitação com o teclado real mostra o texto correto: passou em 2026-12-28, com o status `Confere`
 
 ## Verificado por teste automático
 
@@ -29,7 +29,7 @@ Clique no campo e digite `ação, você, à, ü`. O texto aparece embaixo do cam
 
 ## Não verificado
 
-- Digitação e clique reais na janela.
+- Clique real no botão `Limpar`.
 - Fechar pelo compositor, redimensionar, escala fracionada, X11 e outras GPUs.
 
 ## Limites
@@ -43,4 +43,4 @@ Clique no campo e digite `ação, você, à, ü`. O texto aparece embaixo do cam
 
 ## Recomendação
 
-Seguir com `pkg/ui` como dependência `.Blood`, sem cópia no repositório, se o teste manual passar.
+Seguir com `pkg/ui` como dependência `.Blood`, sem cópia no repositório.

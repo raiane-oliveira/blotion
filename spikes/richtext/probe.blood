@@ -1,0 +1,83 @@
+/// Draws offscreen with the real fonts and compares the caret stops with the pixels:
+/// `blood run richtext.probe.main`.
+namespace richtext.probe
+
+priv const W: u64 = 520
+priv const H: u64 = 320
+priv const WORDS: str = "Ação, você AVATAR To. ffi à ü"
+
+/// The left edge of the first ink between columns `x0` and `x1`, on rows `y0..y1`.
+priv fn first_ink(px: buf<u8>, x0: u64, x1: u64, y0: u64, y1: u64) -> f32 {
+    for x in x0..x1 {
+        for y in y0..y1 {
+            // Coverage in the green channel; the background is almost black.
+            let g = px.get((y * W + x) * 4 + 1)
+            if g > 60 { return x.to_f32() + 1.0 - g.to_f32() / 255.0 }
+        }
+    }
+    -1.0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemStdio } {
+        let mode = ui.SurfaceMode.Headless { scale: .Scale1x }
+        let sh = ui.Window.open(W.to_f32(), H.to_f32(), "probe", ui.tokens.Theme.Dark, mode)
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        let italics = richtext.load_italics(mut sh)
+        std.sys.Stdio.eprintln("italic faces found: $italics")
+
+        // Each style draws a bar alone and a bar after a text: the distance from the caret stop to
+        // the ink of the bar must be the same in both.
+        let kinds: Vec<Vec<richtext.Kind>> = [[], [.Bold], [.Italic], [.Bold, .Italic], [.Code]]
+        let doc = richtext.Doc {}
+        for k in kinds {
+            doc.append("|\n$WORDS|\n", k, "")
+        }
+        for k in kinds { doc.append("Vá fi", k, "") }
+        doc.append("|", [], "")
+        let s = richtext.State { ed: richtext.Editor { doc: move doc }, metrics: richtext.read_metrics(sh) }
+        let w = ui.Scene.new<richtext.Msg>(W.to_f32(), H.to_f32())
+        for _ in 0..3 {
+            w.invalidate()
+            let kind = w.step_host_with(s, mut sh, richtext.draw)
+            let _ = sh.present_offscreen(mut w, kind, false)
+        }
+        let px = std.buf.filled<u8>(W * H * 4, 0)
+        let got = sh.read_pixels(mut std.buf.slice_u8_mut(mut px, 0, W * H * 4))
+        std.sys.Stdio.eprintln("pixels read: $got of ${W * H * 4}")
+        let _ = sh.screenshot("build/richtext-probe.png")
+
+        let paper = w.rect_of(ui.key("root").child("paper")) ?? ui.Rect.zero()
+        let table = richtext.FontTable.read(mut w.slab.v, s.ed.doc, s.metrics)
+        let l = richtext.lay_out(s.ed.doc, richtext.WIDTH, table)
+
+        let widest: f32 = 0.0
+        for r in l.out.runs {
+            let start = r.byte_start.to_u64()
+            let face = richtext.face_of(l.rich.styles[r.style_ix.to_u64()])
+            let real = sh.measure_text(s.ed.doc.text[start..start + r.byte_len.to_u64()], richtext.SIZE_PT, face, "")
+            widest = std.num.max(widest, std.f32.abs(real - r.width.to_f32() / 64.0))
+        }
+        std.sys.Stdio.eprintln("largest gap between table and font, per run: $widest pt")
+
+        let alone: f32 = 0.0
+        let regular: f32 = 0.0
+        let worst: f32 = 0.0
+        for i in 0..l.out.lines.len() {
+            let line = l.out.lines[i]
+            let end = l.nearest(i, std.i64.MAX)
+            let stop = l.stop_of(end.at - 1)
+            let x = paper.x + stop.x.to_f32() / 64.0
+            let y0 = (paper.y + line.y.to_f32() / 64.0).to_u64()
+            let ink = first_ink(px, x.to_u64(), x.to_u64() + 12, y0 + 2, y0 + (line.height / 64).to_u64() - 2)
+            let gap = ink - x
+            if i % 2 == 0 && i < 10 { alone = gap; if i == 0 { regular = gap } }
+            let want = if i == 10 { regular } else { alone }
+            worst = std.num.max(worst, std.f32.abs(gap - want))
+            std.sys.Stdio.eprintln("line $i: stop $x, ink $ink, gap $gap, expected $want")
+        }
+        std.sys.Stdio.eprintln("largest error between caret and drawing: $worst px")
+        if worst <= 0.5 { 0 } else { 1 }
+    }
+}

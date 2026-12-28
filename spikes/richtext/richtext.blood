@@ -1,0 +1,185 @@
+namespace richtext
+
+pub const WIDTH: f32 = 420.0
+
+pub enum Msg {
+    Insert { text: str }
+    Erase { right: bool, unit: ui.CaretUnit }
+    Step { by: Move }
+    Place { at: u64, extend: bool, column: Option<i64> }
+    Press { at: u64, extend: bool }
+    Release
+    Focus { on: bool }
+}
+
+pub struct State {
+    pub ed: Editor
+    /// The column that Up and Down keep to while they cross shorter lines.
+    pub column: Option<i64> = .None
+    pub dragging: bool = false
+    pub focused: bool = false
+    /// Heights of the fonts, in the order of `FACES`.
+    pub metrics: [ui.FontMetrics; 5]
+}
+
+pub fn demo() -> Doc {
+    let d = Doc {}
+    d.append("Um parágrafo com ", [], "")
+    d.append("negrito", [.Bold], "")
+    d.append(", ", [], "")
+    d.append("itálico", [.Italic], "")
+    d.append(", ", [], "")
+    d.append("os dois", [.Bold, .Italic], "")
+    d.append(", ", [], "")
+    d.append("tachado", [.Strike], "")
+    d.append(", ", [], "")
+    d.append("let código = 1", [.Code], "")
+    d.append(" e um ", [], "")
+    d.append("link de exemplo", [.Link], "https://example.com")
+    d.append(". Ação, você, à, ü e o emoji 👩‍💻 no fim.", [], "")
+    d
+}
+
+priv fn pt(raw: i64) -> f32 { ui.tokens.Pt64.from_raw(raw).to_f32() }
+
+/// A box at `x, y` inside the open stack.
+priv fn paint(mut v: ui.View<Msg>, name: str, ix: u64, r: ui.Rect, bg: ui.Color) {
+    let pad = ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 }
+    v.stack_at(name, ix, ui.Box { w: .Hug, h: .Hug, pad }) { mut v =>
+        v.rect("r", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: v.style(ui.Style { bg: .Some(bg) }) })
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let link = ui.Color.srgb(110, 170, 250, 1.0)
+    let m = FontTable.read(mut v, s.ed.doc, s.metrics)
+    let l = lay_out(s.ed.doc, WIDTH, m)
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        let height = std.num.max(pt(l.out.total_height), SIZE_PT * 1.5)
+        v.stack("paper", ui.Box { w: .Fixed(WIDTH), h: .Fixed(height) }) { mut v =>
+            for i in 0..l.out.runs.len() {
+                let r = l.out.runs[i]
+                if l.rich.styles[r.style_ix.to_u64()].font is .Mono {
+                    let line = l.out.lines[r.line.to_u64()]
+                    paint(mut v, "code", i, ui.Rect.new(pt(r.x), pt(line.y), pt(r.width), pt(line.height)), t.surface)
+                }
+            }
+            let (from, to) = (l.stop_of(s.ed.start()), l.stop_of(s.ed.end()))
+            if s.ed.anchor != s.ed.caret {
+                for i in from.line..to.line + 1 {
+                    let line = l.out.lines[i]
+                    let x0 = if i == from.line { from.x } else { 0 }
+                    let x1 = if i == to.line { to.x } else { line.width }
+                    paint(mut v, "sel", i, ui.Rect.new(pt(x0), pt(line.y), pt(x1 - x0), pt(line.height)), ui.Color.srgb(50, 90, 160, 1.0))
+                }
+            }
+            for i in 0..l.out.runs.len() {
+                let r = l.out.runs[i]
+                let style = l.rich.styles[r.style_ix.to_u64()]
+                let start = r.byte_start.to_u64()
+                let fm = ui.tokens.RichMeasurer.metrics(m, style)
+                let ink = if style.is_underline() { link } else { t.text }
+                let text = v.style(ui.Style { font: ui.Font.sized(SIZE_PT, face_of(style)), color: .Some(ink) })
+                let pad = ui.Insets { left: pt(r.x), top: pt(r.y), right: 0.0, bottom: 0.0 }
+                v.stack_at("run", i, ui.Box { w: .Hug, h: .Hug, pad }) { mut v =>
+                    // The host cuts text to its box; the slack keeps a slanted last letter whole.
+                    v.text_box("t", s.ed.doc.text[start..start + r.byte_len.to_u64()], .Fixed(pt(r.width) + 4.0), .Fixed(pt(fm.line_height())), text)
+                }
+                let base = pt(l.out.lines[r.line.to_u64()].baseline_y)
+                if style.is_strikethrough() {
+                    paint(mut v, "strike", i, ui.Rect.new(pt(r.x), base - pt(fm.cap_height) * 0.4, pt(r.width), 1.0), ink)
+                }
+                if style.is_underline() {
+                    paint(mut v, "under", i, ui.Rect.new(pt(r.x), base + 2.0, pt(r.width), 1.0), ink)
+                }
+            }
+            if s.focused {
+                let at = l.stop_of(s.ed.caret)
+                let (y, h): (f32, f32) = if l.out.lines.is_empty() { (0.0, height) } else { (pt(l.out.lines[at.line].y), pt(l.out.lines[at.line].height)) }
+                paint(mut v, "caret", 0, ui.Rect.new(pt(at.x), y, 1.5, h), t.text)
+            }
+        }
+        v.on_input { move e => reply(s, l, move e) }
+        v.label("Cursor ${s.ed.caret}, seleção ${s.ed.start()} a ${s.ed.end()}, marcas ${s.ed.doc.marks.len()}")
+    }
+}
+
+priv fn reply(s: State, l: Layout, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let mods = e.mods
+    let (x, y) = (e.x, e.y)
+    match move e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.Press { at: l.hit(x, y), extend: mods.shift }) } else { .Pass }
+        .Move => if s.dragging { .Send(.Place { at: l.hit(x, y), extend: true, column: .None }) } else { .Pass }
+        .Up { .. } => .Send(.Release)
+        .Cancel => .Send(.Release)
+        .Focus => .Send(.Focus(true))
+        .Blur => .Send(.Focus(false))
+        .Text { text } => .Send(.Insert(move text))
+        .Key { key, .. } => {
+            let caret = s.ed.caret
+            if key is .Space { return .Send(.Insert(" ")) }
+            if key is .Up | .Down {
+                let x = s.column ?? l.stop_of(caret).x
+                return .Send(.Place { at: l.beside(caret, key is .Down, x), extend: mods.shift, column: .Some(x) })
+            }
+            match ui.edit_key(key, mods) {
+                .Move { unit: .Line, right, extend } => .Send(.Place { at: l.edge(caret, right), extend, column: .None })
+                .Move { unit, right, extend } => .Send(.Step(Move { right, unit, extend }))
+                .Delete { unit, right } => .Send(.Erase { right, unit })
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let column: Option<i64> = .None
+    match move msg {
+        .Insert { text } => s.ed.insert(text)
+        .Erase { right, unit } => s.ed.erase(right, unit)
+        .Step { by } => s.ed.step(by)
+        .Place { at, extend, column: kept } => { s.ed.place(at, extend); column = kept }
+        .Press { at, extend } => { s.ed.place(at, extend); s.dragging = true }
+        .Release => s.dragging = false
+        .Focus { on } => s.focused = on
+    }
+    s.column = column
+    move cmds
+}
+
+/// Registers the first installed italic faces; Linux has none among the built-in `ui.FACE_*` slots.
+pub fn load_italics(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    for (italic, both) in [
+        ("NotoSans-Italic", "NotoSans-BoldItalic"),
+        ("DejaVuSans-Oblique", "DejaVuSans-BoldOblique"),
+        ("LiberationSans-Italic", "LiberationSans-BoldItalic"),
+    ] {
+        if sh.font(FACE_ITALIC, italic, 0) && sh.font(FACE_BOLD_ITALIC, both, 3) { return true }
+    }
+    false
+}
+
+pub fn read_metrics(sh: ui.Window) -> [ui.FontMetrics; 5] needs { ui.WindowHost } {
+    let all: [ui.FontMetrics; 5] = [ui.FontMetrics.fallback(SIZE_PT / 13.0); 5]
+    for i in 0..FACES.len() {
+        if sh.font_metrics(SIZE_PT, FACES[i]) is .Some(found) { all[i] = found }
+    }
+    all
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let (w, h): (f32, f32) = (520.0, 320.0)
+        let sh = ui.Window.open(w, h, "Blotion spike: rich text", ui.tokens.Theme.Dark, .Standard {})
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        let _ = load_italics(mut sh)
+        let scene = ui.Scene.new<Msg>(w, h)
+        let state = State { ed: Editor { doc: demo() }, metrics: read_metrics(sh) }
+        sh.run_with(mut scene, mut state, 16, draw, on)
+    }
+    0
+}

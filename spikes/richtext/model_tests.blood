@@ -1,0 +1,111 @@
+namespace richtext
+
+priv fn sample() -> Doc {
+    let d = Doc {}
+    d.append("a ", [], "")
+    d.append("bold", [.Bold], "")
+    d.append(" b ", [], "")
+    d.append("link", [.Link], "https://example.com")
+    d.append(" c", [], "")
+    d
+}
+
+priv fn marked(d: Doc, kind: Kind) -> str {
+    let out: str = ""
+    for m in d.marks {
+        if m.kind == kind { out.push("[${d.text[m.start..m.end]}]") }
+    }
+    out
+}
+
+priv fn typed(at: u64, text: str) -> Editor {
+    let e = Editor { doc: sample() }
+    e.place(at, false)
+    e.insert(text)
+    e
+}
+
+test "typing at the end of a mark joins it, except for a link" {
+    assert marked(typed(6, "X").doc, .Bold) == "[boldX]"
+    assert marked(typed(13, "X").doc, .Link) == "[link]"
+}
+
+test "typing at the start of a mark stays outside and in the middle joins" {
+    assert marked(typed(2, "X").doc, .Bold) == "[bold]"
+    assert marked(typed(9, "X").doc, .Link) == "[link]"
+    assert marked(typed(4, "ç").doc, .Bold) == "[boçld]"
+    assert marked(typed(11, "ç").doc, .Link) == "[liçnk]"
+}
+
+test "replacing a selection keeps the marks of its first character" {
+    let e = Editor { doc: sample(), anchor: 2, caret: 6 }
+    e.insert("X")
+    assert e.doc.text == "a X b link c" && marked(e.doc, .Bold) == "[X]"
+    e = Editor { doc: sample(), anchor: 11, caret: 4 }
+    e.insert("X")
+    assert e.doc.text == "a boXnk c"
+    assert marked(e.doc, .Bold) == "[boX]" && marked(e.doc, .Link) == "[nk]"
+}
+
+test "erasing a whole mark removes it and erasing the gap merges its neighbours" {
+    let e = Editor { doc: sample(), anchor: 2, caret: 6 }
+    e.erase(false, .Grapheme)
+    assert e.doc.text == "a  b link c" && marked(e.doc, .Bold) == ""
+    let d = Doc {}
+    d.append("ab", [.Bold], "")
+    d.append("-", [], "")
+    d.append("cd", [.Bold], "")
+    d.replace(2, 3, "")
+    assert marked(d, .Bold) == "[abcd]"
+}
+
+test "caret and erasing treat accents and joined emoji as one character" {
+    let e = Editor {}
+    e.insert("çã👩‍💻e\u{301}")
+    let len = e.doc.text.len()
+    let stops: Vec<u64> = [len]
+    while e.caret > 0 {
+        e.step(Move { right: false })
+        stops.push(e.caret)
+    }
+    assert stops == [18, 15, 4, 2, 0]
+    e.place(15, false)
+    e.erase(false, .Grapheme)
+    assert e.doc.text == "çãe\u{301}"
+    e.erase(true, .Grapheme)
+    assert e.doc.text == "çã"
+}
+
+priv const PIECES: [str; 9] = ["a", "ç", "ã", " ", "👩‍💻", "\u{301}", "\u{200d}", "fi", "🇧🇷"]
+
+priv fn check_valid(e: Editor) {
+    let text = e.doc.text
+    let len = text.len()
+    assert ui.edit_snap(text, 0, len, e.caret) == e.caret
+    assert ui.edit_snap(text, 0, len, e.anchor) == e.anchor
+    for i in 0..e.doc.marks.len() {
+        let m = e.doc.marks[i].clone()
+        assert m.start < m.end && m.end <= len
+        assert text.is_char_boundary(m.start) && text.is_char_boundary(m.end)
+        for j in 0..i {
+            let o = e.doc.marks[j].clone()
+            assert o.kind != m.kind || o.url != m.url || o.end < m.start || m.end < o.start
+        }
+    }
+}
+
+test "inserting and erasing never leaves a mark outside the text" (seed: u64, mut t: std.Tape) {
+    let e = Editor { doc: sample() }
+    for _ in 0..t.pick(40) {
+        let len = e.doc.text.len()
+        match t.pick(6) {
+            0 => e.place(t.pick(len + 1), false)
+            1 => e.place(t.pick(len + 1), true)
+            2 => e.erase(t.pick(2) == 1, .Grapheme)
+            3 => e.erase(t.pick(2) == 1, .Word)
+            4 => e.step(Move { right: t.pick(2) == 1, extend: t.pick(2) == 1 })
+            _ => e.insert(PIECES[t.pick(9)])
+        }
+        check_valid(e)
+    }
+}

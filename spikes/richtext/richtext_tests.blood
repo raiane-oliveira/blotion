@@ -1,0 +1,109 @@
+namespace richtext
+
+priv struct Rig { priv w: ui.Scene<Msg>, priv s: State }
+
+priv fn open(move doc: Doc) -> Rig {
+    let r = Rig {
+        w: ui.Scene.open<Msg>(64, 520.0, 320.0)
+        s: State { ed: Editor { doc: move doc }, metrics: [ui.FontMetrics.fallback(SIZE_PT / 13.0); 5] }
+    }
+    let sh = ui.FakeShell {}
+    let _ = r.w.step_with(r.s, mut sh, ui.OutlineText {}, draw)
+    r
+}
+
+/// Sends `kind` as the window host does.
+priv fn Rig.send(mut r: Rig, kind: u32, mods: u32, a: i32, b: i32) {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: 1 }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut r.w, mut r.s, draw, on)
+}
+
+priv fn Rig.key(mut r: Rig, code: i32, shift: bool) {
+    r.send(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift }), code, 0)
+}
+
+priv fn Rig.text(mut r: Rig, text: str) {
+    for ch in text.chars() { r.send(ui.engine.EV_TEXT, 0, 0, ch.to_i32()) }
+}
+
+/// Moves or presses the pointer in the middle of the line, on the caret stop of byte `at`.
+priv fn Rig.point(mut r: Rig, kind: u32, at: u64) {
+    let l = lay_out(r.s.ed.doc, WIDTH, FontTable.read(mut r.w.draft, r.s.ed.doc, r.s.metrics))
+    let stop = l.stop_of(at)
+    let line = l.out.lines[stop.line]
+    let .Some(paper) = r.w.rect_of(ui.key("root").child("paper")) else { assert false; return }
+    let x = paper.x * 16.0 + stop.x.to_f32() / 4.0
+    let y = paper.y * 16.0 + (line.y + line.height / 2).to_f32() / 4.0
+    r.send(kind, 0, x.to_i32(), y.to_i32())
+}
+
+priv fn Rig.selected(r: Rig) -> str { r.s.ed.doc.text[r.s.ed.start()..r.s.ed.end()].clone() }
+
+priv fn at_of(d: Doc, text: str) -> u64 { d.text.find(text) ?? 0 }
+
+test "the sample wraps and every line keeps its runs inside the width" {
+    let r = open(demo())
+    let l = lay_out(r.s.ed.doc, WIDTH, FontTable.read(mut r.w.draft, r.s.ed.doc, r.s.metrics))
+    assert l.out.lines.len() > 2
+    for line in l.out.lines { assert line.width <= ui.tokens.Pt64.from_f32(WIDTH).raw }
+}
+
+test "a click places the caret in every style and composed text goes in with its mark" {
+    for word in ["negrito", "itálico", "tachado", "código", "link"] {
+        let r = open(demo())
+        let at = at_of(r.s.ed.doc, word) + 1
+        r.point(ui.engine.EV_DOWN, at)
+        r.point(ui.engine.EV_UP, at)
+        assert r.s.focused && r.s.ed.caret == at && r.s.ed.anchor == at
+        let marks = r.s.ed.doc.marks.len()
+        r.text("çã")
+        r.key(ui.engine.HOST_KEY_SPACE, false)
+        assert r.s.ed.doc.text[at..at + 5] == "çã "
+        assert r.s.ed.doc.marks.len() == marks
+        for m in r.s.ed.doc.marks { if m.start < at && at < m.end { assert m.end >= at + 5 } }
+        for _ in 0..3 { r.key(ui.engine.HOST_KEY_BACKSPACE, false) }
+        assert r.s.ed.doc == demo() && r.s.ed.caret == at
+    }
+}
+
+test "arrows cross styles, accents and joined emoji one character at a time" {
+    let r = open(demo())
+    r.point(ui.engine.EV_DOWN, 0)
+    r.point(ui.engine.EV_UP, 0)
+    let text = r.s.ed.doc.text.clone()
+    let steps: u64 = 0
+    while r.s.ed.caret < text.len() {
+        r.key(ui.engine.HOST_KEY_RIGHT, false)
+        steps += 1
+    }
+    // The woman coder is three code points and one step.
+    assert steps == std.text.char_count(text) - 2
+    for _ in 0..steps { r.key(ui.engine.HOST_KEY_LEFT, false) }
+    assert r.s.ed.caret == 0
+}
+
+test "up and down keep the column and shift extends the selection" {
+    let r = open(demo())
+    r.point(ui.engine.EV_DOWN, 10)
+    r.point(ui.engine.EV_UP, 10)
+    r.key(ui.engine.HOST_KEY_DOWN, false)
+    assert r.s.ed.caret > 10
+    r.key(ui.engine.HOST_KEY_UP, false)
+    assert r.s.ed.caret == 10
+    for _ in 0..4 { r.key(ui.engine.HOST_KEY_RIGHT, true) }
+    assert r.s.ed.anchor == 10 && r.selected() == demo().text[10..14]
+    r.key(ui.engine.HOST_KEY_LEFT, false)
+    assert r.s.ed.caret == 10 && r.s.ed.anchor == 10
+}
+
+test "dragging selects across styles and lines, and typing replaces it" {
+    let r = open(demo())
+    let (from, to) = (at_of(r.s.ed.doc, "grito"), at_of(r.s.ed.doc, "exemplo"))
+    r.point(ui.engine.EV_DOWN, from)
+    r.point(ui.engine.EV_MOVE, to)
+    r.point(ui.engine.EV_UP, to)
+    r.point(ui.engine.EV_MOVE, 0)
+    assert r.selected() == demo().text[from..to]
+    r.text("ü")
+    assert r.s.ed.doc.text.starts_with("Um parágrafo com neüexemplo")
+}
