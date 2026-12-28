@@ -105,5 +105,10 @@ priv fn migrations() -> Vec<sql.Migration> {
             name: "add_database_trash",
             up: "ALTER TABLE database ADD COLUMN deleted_at INTEGER;",
         },
+        sql.Migration {
+            version: 3,
+            name: "add_page_favorite",
+            up: "ALTER TABLE page ADD COLUMN favorite_order TEXT;",
+        },
     ]
 }

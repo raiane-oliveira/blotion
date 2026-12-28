@@ -129,9 +129,12 @@ test "a database that fails the integrity check is neither backed up nor migrate
     provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
         provide { std.sys.SimFs } {
             create_database()?
-            // Zeroes the type byte of the last page, which is a B-tree.
+            let root = provide { sql.sqlite.Open(DB, .{}) } {
+                sql"SELECT rootpage FROM sqlite_schema WHERE name = 'page_by_parent'".scalar<i64>()?
+            }
+            // Zeroes the type byte of the B-tree of an index.
             let image = std.sys.Fs.read(DB)?
-            image[image.len() - 4096] = 0
+            image[(root.to_u64() - 1) * 4096] = 0
             std.sys.Fs.write(DB, image)?
 
             let refused = try { prepare_with(DB, newer_steps())?; false } catch {

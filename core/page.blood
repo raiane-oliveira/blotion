@@ -33,6 +33,8 @@ pub struct Page {
     pub cover: Option<AssetHash> = .None
     pub font: Font = .Sans
     pub width: Width = .Normal
+    /// The position among the favorites, for a page that is one. Two may have the same.
+    pub favorite: Option<OrderKey> = .None
     pub created_at: std.time.Timestamp
     pub edited_at: std.time.Timestamp
     pub deleted_at: Option<std.time.Timestamp> = .None

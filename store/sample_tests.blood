@@ -216,7 +216,7 @@ priv fn sample_records() -> Vec<core.Record> fails { core.Error } {
             id: page_id(1), parent: .Page(page_id(0)), icon: .Some(.Native { name: "code", color: .Purple })
             font: .Serif, width: .Full, deleted_at: .Some(time(5)), ..page.clone()
         })
-        .Page(core.Page { id: page_id(2), parent: .Page(page_id(1)), icon: .Some(.Image(hash()?)), font: .Mono, ..page.clone() })
+        .Page(core.Page { id: page_id(2), parent: .Page(page_id(1)), icon: .Some(.Image(hash()?)), font: .Mono, favorite: .Some(order(1)?), ..page.clone() })
         .Database(core.Database { id: database_id(0), page: page_id(0), title: "Cursos", icon: .Some(.Emoji("📚")) })
         .Database(core.Database { id: database_id(1), page: page_id(0), title: "Links", deleted_at: .Some(time(7)) })
     ]
