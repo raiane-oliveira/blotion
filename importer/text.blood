@@ -1,0 +1,191 @@
+namespace importer
+
+/// The styles of a stretch of text.
+@derive(Eq)
+priv struct Look {
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    strike: bool = false
+    code: bool = false
+    link: Option<str> = .None
+    color: Option<core.Color> = .None
+    background: Option<core.Color> = .None
+    mention: Option<core.PageId> = .None
+}
+
+priv struct Run { text: str, look: Look }
+
+/// Joins the runs, with one mark for each stretch that has the same style.
+priv fn rich_text(runs: Vec<Run>) -> core.RichText {
+    let rich = core.RichText {}
+    for run in runs {
+        if run.text.is_empty() { continue }
+        let start = rich.text.len()
+        rich.text.push(run.text)
+        let end = rich.text.len()
+        for style in styles(run.look) {
+            if rich.marks.find_index({ m => m.end == start && m.style == style }) is .Some(i) {
+                rich.marks[i].end = end
+            } else {
+                rich.marks.push(core.Mark { start, end, style: style.clone() })
+            }
+        }
+    }
+    rich
+}
+
+priv fn styles(look: Look) -> Vec<core.Style> {
+    let styles: Vec<core.Style> = []
+    if look.bold { styles.push(.Bold) }
+    if look.italic { styles.push(.Italic) }
+    if look.underline { styles.push(.Underline) }
+    if look.strike { styles.push(.Strike) }
+    if look.code { styles.push(.Code) }
+    if look.link is .Some(url) { styles.push(.Link(url.clone())) }
+    if look.color is .Some(color) { styles.push(.Color(color)) }
+    if look.background is .Some(color) { styles.push(.Background(color)) }
+    if look.mention is .Some(page) { styles.push(.Mention(page)) }
+    styles
+}
+
+/// The color that Notion calls `name`.
+priv fn color_named(name: str) -> Option<core.Color> {
+    match name {
+        "gray" | "lightgray" => .Some(.Gray)
+        "brown" => .Some(.Brown)
+        "orange" => .Some(.Orange)
+        "yellow" => .Some(.Yellow)
+        "green" => .Some(.Green)
+        "teal" => .Some(.Teal)
+        "blue" => .Some(.Blue)
+        "purple" => .Some(.Purple)
+        "pink" => .Some(.Pink)
+        "red" => .Some(.Red)
+        _ => .None
+    }
+}
+
+/// Reads classes like `block-color-red` and `block-color-red_background`, for `prefix`
+/// `block-color-`, into `color` and `background`.
+priv fn read_colors(node: Node, prefix: str, mut color: Option<core.Color>, mut background: Option<core.Color>) {
+    for class in classes(node) {
+        let name = std.text.strip_prefix(class, prefix) catch { NotFound { .. } => continue }
+        if (try std.text.strip_suffix(name, "_background")).ok() is .Some(base) {
+            if is_color(base) { background = color_named(base) }
+        } else if is_color(name) { color = color_named(name) }
+    }
+}
+
+priv fn is_color(name: str) -> bool { name == "default" || color_named(name).is_some() }
+
+priv fn collect_text(mut s: State, source: Source, nodes: [u64], block: core.BlockId) -> core.RichText {
+    let runs: Vec<Run> = []
+    for node in nodes { collect(mut s, source, node, .Some(block), Look {}, mut runs) }
+    rich_text(runs)
+}
+
+/// Adds the text of an element and its styles to `runs`.
+priv fn collect(mut s: State, source: Source, at: u64, block: Option<core.BlockId>, look: Look, mut runs: Vec<Run>) {
+    let node = source.nodes[at]
+    let above = source.nodes[node.parent]
+    if node.tag.is_empty() {
+        // The space between the cells of a table isn't text.
+        let is_space = is_one_of(["table", "thead", "tbody", "tr"], above.tag) && node.text.trim().is_empty()
+        if !is_space { runs.push(Run { text: node.text.clone(), look: look.clone() }) }
+        return
+    }
+    if has_class(node, "icon") {
+        // A mention shows the icon of its page.
+        if look.mention.is_some() { return }
+        if node.tag != "img" {
+            runs.push(Run { text: attribute(node, "data-emoji") ?? plain_text(source.nodes, at), look: look.clone() })
+            return
+        }
+    }
+    let inner = look.clone()
+    match node.tag {
+        "br" => runs.push(Run { text: "\n", look: look.clone() })
+        "b" | "strong" => inner.bold = true
+        "i" | "em" => inner.italic = true
+        "u" => inner.underline = true
+        "s" | "del" | "strike" => inner.strike = true
+        "code" => inner.code = true
+        "a" => {
+            collect_link(mut s, source, at, block, move inner, mut runs)
+            return
+        }
+        "mark" => {
+            read_colors(node, "highlight-", mut inner.color, mut inner.background)
+            check_classes(mut s, source, at, block)
+        }
+        "span" => {
+            if has_class(node, "notion-text-equation-token") || has_class(node, "katex") {
+                // The formula is there twice, as MathML and as HTML, with its source in the first.
+                let formula = find_inside(source.nodes, at, "annotation") ?? at
+                runs.push(Run { text: plain_text(source.nodes, formula), look: look.clone() })
+                report(mut s, source, at, block, .Simplified(label(node)))
+                return
+            }
+            // Notion writes an underline as a border.
+            if (attribute(node, "style") ?? "").contains("border-bottom") { inner.underline = true }
+            check_classes(mut s, source, at, block)
+        }
+        "img" => report(mut s, source, at, block, .Dropped(label(node)))
+        "td" | "th" => {
+            let first = above.children.find_index({ c => !source.nodes[c].tag.is_empty() })
+            if first is .Some(i) && above.children[i] != at { runs.push(Run { text: "\t", look: look.clone() }) }
+        }
+        "script" | "style" => return
+        _ => {
+            if !is_one_of(INLINE, node.tag) && runs.any({ r => !r.text.is_empty() }) { runs.push(Run { text: "\n", look: look.clone() }) }
+            if !is_one_of(LAYOUT, node.tag) { report(mut s, source, at, block, .Simplified(label(node))) }
+        }
+    }
+    for child in node.children { collect(mut s, source, child, block, inner, mut runs) }
+}
+
+priv fn collect_link(mut s: State, source: Source, at: u64, block: Option<core.BlockId>, move look: Look, mut runs: Vec<Run>) {
+    let node = source.nodes[at]
+    let url = attribute(node, "href") ?? ""
+    let title: Option<str> = .None
+    if linked_id(node, source.file, s.files) is .Some(uuid) {
+        let page = core.PageId { uuid }
+        title = s.titles.get_cloned(page)
+        if title.is_none() && !s.csvs.any({ c => c.0.uuid == uuid }) { report(mut s, source, at, block, .MissingPage(page)) }
+        // The address on the web is still good for a page that isn't here.
+        if title.is_some() || !is_web(url) && !s.csvs.any({ c => c.0.uuid == uuid }) { look.mention = .Some(page) }
+    }
+    if look.mention.is_some() {
+        if url.contains("#") { report(mut s, source, at, block, .Link(url.clone())) }
+    } else if is_web(url) {
+        look.link = .Some(url.clone())
+    } else if attribute(node, "href").is_some() { report(mut s, source, at, block, .Link(url.clone())) }
+
+    let start = runs.len()
+    for child in node.children { collect(mut s, source, child, block, look, mut runs) }
+    if move title is .Some(current) {
+        let text = std.text.join([r.text.clone() for r in runs[start..]], "")
+        if text.trim() != current.trim() { report(mut s, source, at, block, .LinkText(move text)) }
+    }
+}
+
+/// The text of an element without its icons and formats.
+priv fn plain_text(nodes: Vec<Node>, at: u64) -> str {
+    let node = nodes[at]
+    if node.tag.is_empty() { return node.text.clone() }
+    if node.tag == "br" { return "\n" }
+    let text: str = ""
+    for child in node.children {
+        if !has_class(nodes[child], "icon") { text.push(plain_text(nodes, child)) }
+    }
+    text
+}
+
+/// Whether nothing would be lost without the element.
+priv fn is_blank(nodes: Vec<Node>, at: u64) -> bool {
+    let node = nodes[at]
+    if is_one_of(["", "br", "p", "span", "div", "script", "style", "link", "meta"], node.tag) {
+        node.text.trim().is_empty() && attribute(node, "data-emoji").is_none() && node.children.all({ c => is_blank(nodes, c) })
+    } else { false }
+}

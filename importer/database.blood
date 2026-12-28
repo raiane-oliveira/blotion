@@ -1,0 +1,88 @@
+namespace importer
+
+priv struct FoundDatabase { page: core.PageId, title: str, icon: Option<core.Icon> = .None, name: Option<str> = .None }
+
+/// Whether the element is the outermost one of a database shown in the page.
+priv fn is_database(source: Source, at: u64) -> bool {
+    has_class(source.nodes[at], "collection-content") && {
+        let above = at
+        let inside = false
+        while above > source.article {
+            above = source.nodes[above].parent
+            if has_class(source.nodes[above], "collection-content") { inside = true }
+        }
+        !inside
+    }
+}
+
+/// The database of an element that shows one. The element of a view has an id of its own, and then
+/// only the name of the CSV tells which database it shows.
+priv fn database_id(s: State, source: Source, at: u64) -> core.DatabaseId {
+    let written = parse_uuid(attribute(source.nodes[at], "id") ?? "")
+    if written is .Some(uuid) && s.csvs.any({ c => c.0 == core.DatabaseId { uuid } }) { return core.DatabaseId { uuid } }
+    let page = core.DatabaseId { uuid: source.page.uuid }
+    let key = ""
+    if find_inside(source.nodes, at, ".collection-title") is .Some(title) {
+        key = name_key(plain_text(source.nodes, title))
+        let same = [c.0 for c in s.csvs if !key.is_empty() && c.1 == key]
+        if same.len() == 1 { return same[0] }
+    } else if s.csvs.any({ c => c.0 == page }) { return page }
+    core.DatabaseId { uuid: written ?? derived_id(source.page.uuid, "database/$key") }
+}
+
+/// What is left of a title in the name of a file, which can't have every character.
+priv fn name_key(title: str) -> str {
+    let key: str = ""
+    for c in title.chars() {
+        if c > 127 && c != 0xa0 || c < 128 && std.text.is_ascii_alnum(c.to_u8()) { std.text.push_char(mut key, c) }
+    }
+    key
+}
+
+priv fn table_rows(nodes: Vec<Node>, at: u64) -> Vec<u64> {
+    let table: Option<u64> = if nodes[at].tag == "table" { .Some(at) } else { find_inside(nodes, at, "table") }
+    let .Some(t) = table else { return [] }
+    let .Some(body) = find_inside(nodes, t, "tbody") else { return [] }
+    [row for row in nodes[body].children if nodes[row].tag == "tr"]
+}
+
+priv fn convert_database(mut s: State, source: Source, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    check_classes(mut s, source, at, parent)
+    let database = database_id(s, source, at)
+    let block = start_block(mut s, source, at, attribute(nodes[at], "id") ?? "", parent, .Database { database, full_page: false })?
+    let id = block.id
+    let rows = table_rows(nodes, at)
+
+    let heading = find_inside(nodes, at, ".collection-title")
+    let title = if heading is .Some(node) { plain_text(nodes, node) } else { s.titles.get_cloned(source.page) ?? "" }
+    let name: Option<str> = .None
+    if find_inside(nodes, at, "thead") is .Some(head) {
+        let names: Vec<str> = [plain_text(nodes, i) for i in head..nodes.len() if nodes[i].tag == "th" && is_inside(nodes, i, head)]
+        let column: Option<u64> = if rows.is_empty() { .Some(0) } else { nodes[rows[0]].children.find_index({ c => has_class(nodes[c], "cell-title") }) }
+        if names.get_cloned(column ?? 0) is .Some(written) && !written.trim().is_empty() { name = .Some(move written) }
+    }
+    add_database(mut s, source, heading ?? at, database, move title, move name)?
+    if !s.csvs.any({ c => c.0 == database }) { report(mut s, source, at, .Some(id), .UnknownDatabase(database)) }
+    if !rows.is_empty() { report(mut s, source, at, .Some(id), .Rows { database, count: rows.len() }) }
+    for child in nodes[at].children {
+        let is_table = nodes[child].tag == "table" || find_inside(nodes, child, "table").is_some()
+        if nodes[at].tag != "table" && heading != .Some(child) && !is_table && !is_blank(nodes, child) {
+            report(mut s, source, child, .Some(id), .Dropped(label(nodes[child])))
+        }
+    }
+    add_block(mut s, move block)
+}
+
+/// Joins what each place that shows a database tells about it. `titled` is the element that can have
+/// its icon, and `name` the name of the `Title` property, which only a table has.
+priv fn add_database(
+    mut s: State, source: Source, titled: u64, database: core.DatabaseId, move title: str, move name: Option<str>
+) fails { core.Error } {
+    let found = s.databases.get_cloned(database) ?? FoundDatabase { page: s.hosts.get_cloned(database) ?? source.page, title: move title }
+    if found.name.is_none() { found.name = move name }
+    if found.icon.is_none() && !has_class(source.nodes[titled], "collection-content") {
+        found.icon = find_icon(mut s, source, titled, .None)?
+    }
+    s.databases.insert(database, move found)
+}

@@ -1,5 +1,388 @@
 namespace importer
 
-test "label names the importer package" {
-    assert label() == "Blotion importer"
+priv const PAGE: str = "11111111-1111-4111-8111-111111111111"
+priv const OTHER: str = "22222222-2222-4222-8222-222222222222"
+priv const THIRD: str = "33333333-3333-4333-8333-333333333333"
+priv const BLOCK: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_000 }
+
+priv fn page_id(text: str) -> core.PageId { core.PageId { uuid: parse_uuid(text) ?? std.Uuid.nil() } }
+priv fn block_id(text: str) -> core.BlockId { core.BlockId { uuid: parse_uuid(text) ?? std.Uuid.nil() } }
+priv fn database_id_of(text: str) -> core.DatabaseId { core.DatabaseId { uuid: parse_uuid(text) ?? std.Uuid.nil() } }
+
+priv fn article(id: str, title: str, body: str) -> str {
+    "<html><head><title>x</title><style>p > a { }</style></head><body><article id=\"$id\" class=\"page sans\"><header><h1 class=\"page-title\">$title</h1></header><div class=\"page-body\">$body</div></article></body></html>"
+}
+
+/// Converts the files, and checks what is true of any result: `core` accepts it, and converting
+/// again gives the same.
+priv fn checked(files: Vec<(str, str)>, images: Vec<str>, others: Vec<str>) -> (Import, core.Workspace) fails { core.Error } {
+    let results: Vec<Import> = []
+    for _ in 0..2 {
+        let export = Export { others: others.clone() }
+        for (path, html) in files { export.pages.push(HtmlFile { path: path.clone(), html: html.clone() }) }
+        for path in images { export.images.insert(path.clone(), std.bytes.of_str(path)) }
+        results.push(convert(move export, NOW)?)
+    }
+    assert results[0] == results[1]
+    let w = core.Workspace.new()
+    let _ = w.apply(.SetRecords { write: results[0].records.clone(), erase: [] })?
+    (results[0].clone(), move w)
+}
+
+/// The blocks and problems of a page with this body.
+priv fn convert_body(body: str) -> (Vec<core.Block>, Vec<Problem>) fails { core.Error } {
+    let (result, _) = checked([("Página.html", article(PAGE, "Página", body))], [], [])?
+    (blocks_of(result), problems_of(result))
+}
+
+priv fn blocks_of(result: Import) -> Vec<core.Block> {
+    let blocks: Vec<core.Block> = []
+    for r in result.records { if r is .Block(b) { blocks.push(b.clone()) } }
+    blocks
+}
+
+priv fn problems_of(result: Import) -> Vec<Problem> { [i.problem.clone() for i in result.issues] }
+
+test "a page keeps its title, icon, cover, font and id" {
+    let html = """
+        <article id="$PAGE" class="page mono"><header><img class="page-cover-image" src="Arquivos/capa%20azul.gif"/>
+        <div class="page-header-icon"><span class="icon" data-emoji="🌱"></span></div>
+        <h1 class="page-title">Horta &amp; jardim</h1><p class="page-description"></p></header><div class="page-body"></div></article>
+        """
+    let (result, w) = checked([("Horta.html", html)], ["Arquivos/capa azul.gif"], [])?
+    let page = w.pages.get(page_id(PAGE))?
+    assert page.title == "Horta & jardim" && page.font == .Mono && page.parent == .Root
+    assert page.icon == .Some(.Emoji("🌱"))
+    assert page.created_at == NOW && page.edited_at == NOW
+    assert page.cover == .Some(result.assets[0].hash.clone())
+    assert result.issues.is_empty() && blocks_of(result).is_empty()
+
+    let asset = result.assets[0].clone()
+    assert asset.kind == "image/gif" && asset.name == "capa azul.gif"
+    assert asset.bytes == std.bytes.of_str("Arquivos/capa azul.gif")
+    assert asset.hash.to_str() == std.enc.hex_str(std.crypto.sha256(asset.bytes))
+
+    let serif = article(PAGE, "", "").replace("page sans", "page serif")
+    let (_, other) = checked([("a.html", serif)], [], [])?
+    assert other.pages.get(page_id(PAGE))?.font == .Serif
+}
+
+test "what a page loses is reported" {
+    let html = """
+        <article id="$PAGE" class="page sans"><header><img class="page-cover-image" src="https://example.com/a.png" style="object-position:center 10%"/>
+        <h1 class="page-title">Um <em>dois</em></h1><p class="page-description">Sobre</p>
+        <table class="properties"><tbody><tr><th>Área</th><td>Casa</td></tr></tbody></table></header><div class="page-body"></div></article>
+        """
+    let (result, w) = checked([("a.html", html)], [], [])?
+    assert w.pages.get(page_id(PAGE))?.title == "Um dois"
+    assert problems_of(result) == [
+        .RemoteFile("https://example.com/a.png"), .Dropped("img.page-cover-image[style]"), .Simplified("h1.page-title")
+        .Dropped("table.properties"), .Simplified("p.page-description")
+    ]
+    assert blocks_of(result)[0].text.text == "Sobre"
+    assert result.issues[0].place == Place { file: "a.html", line: 1 }
+    assert result.issues[2].place == Place { file: "a.html", line: 2 }
+}
+
+test "simple blocks" {
+    let (blocks, problems) = convert_body("<p id=\"$BLOCK\">um</p><h1>dois</h1><h2>três</h2><h3>quatro</h3><hr/><blockquote>cinco<br/>seis</blockquote><p></p>")?
+    assert problems.is_empty()
+    let kinds: Vec<core.BlockKind> = [b.kind.clone() for b in blocks]
+    assert kinds == [.Paragraph, .Heading1, .Heading2, .Heading3, .Divider, .Quote, .Paragraph]
+    assert blocks[0].id == block_id(BLOCK)
+    assert [b.text.text.clone() for b in blocks] == ["um", "dois", "três", "quatro", "", "cinco\nseis", ""]
+    for i in 1..blocks.len() { assert blocks[i - 1].order < blocks[i].order }
+}
+
+test "lists, to-dos and toggles keep what is inside them" {
+    let (blocks, problems) = convert_body("""
+        <ul id="$BLOCK" class="bulleted-list"><li>um<ul class="bulleted-list"><li>dentro</li></ul></li></ul>
+        <ol class="numbered-list" start="1"><li>a</li></ol><ol class="numbered-list" start="2"><li>b</li></ol>
+        <ul class="to-do-list"><li><input type="checkbox" checked=""/><span class="to-do-children-checked">feito</span></li></ul>
+        <ul class="to-do-list"><li><input type="checkbox"/><span class="to-do-children-unchecked">a fazer</span><div class="indented"><p>nota</p></div></li></ul>
+        <ul id="$OTHER" class="toggle"><li><details open=""><summary>abre</summary><p>fecha</p></details></li></ul>
+        """)?
+    assert problems.is_empty()
+    let kinds: Vec<core.BlockKind> = [b.kind.clone() for b in blocks]
+    assert kinds == [.Bulleted, .Bulleted, .Numbered, .Numbered, .Todo(true), .Todo(false), .Paragraph, .Toggle, .Paragraph]
+    assert [b.text.text.clone() for b in blocks] == ["um", "dentro", "a", "b", "feito", "a fazer", "nota", "abre", "fecha"]
+    assert blocks[0].id == block_id(BLOCK) && blocks[1].parent == .Some(blocks[0].id)
+    assert blocks[6].parent == .Some(blocks[5].id)
+    assert blocks[7].id == block_id(OTHER) && blocks[8].parent == .Some(blocks[7].id)
+}
+
+test "a list that doesn't count from where it should is reported" {
+    let (_, problems) = convert_body("<ol start=\"3\"><li>a</li></ol><p>x</p><ol start=\"1\"><li>b</li><li>c</li></ol><ol start=\"3\"><li>d</li></ol>")?
+    assert problems == [.Dropped("ol[start]")]
+}
+
+test "a toggle heading becomes a heading" {
+    let (blocks, problems) = convert_body("<details><summary style=\"font-weight:600;font-size:1.5em\">t</summary><p>x</p></details>")?
+    assert blocks[0].kind == .Heading2 && blocks[1].parent == .Some(blocks[0].id)
+    assert problems == [.Simplified("details")]
+}
+
+test "callouts have an icon, a color and blocks inside" {
+    let (blocks, problems) = convert_body("""
+        <figure class="block-color-gray_background callout" id="$BLOCK"><div style="font-size:1.5em"><span class="icon" data-emoji="💡"></span></div><div style="width:100%">texto<p>dentro</p></div></figure>
+        <figure class="callout"><div><img class="icon notion-static-icon" src="https://app.notion.com/icons/arrow-up_blue.svg"/></div><div>b</div></figure>
+        <aside class="callout">sem ícone</aside>
+        """)?
+    assert problems.is_empty()
+    assert blocks[0].kind == .Callout(.Some(.Emoji("💡"))) && blocks[0].text.text == "texto" && blocks[0].background == .Some(.Gray)
+    assert blocks[1].text.text == "dentro" && blocks[1].parent == .Some(block_id(BLOCK))
+    assert blocks[2].kind == .Callout(.Some(.Native { name: "arrow-up", color: .Blue })) && blocks[2].text.text == "b"
+    assert blocks[3].kind == .Callout(.None) && blocks[3].text.text == "sem ícone"
+}
+
+test "code keeps its language and its text as it is" {
+    let (blocks, problems) = convert_body("<pre class=\"code\"><code class=\"language-Plain Text\">if a &lt; b:\n    <span class=\"token\">c</span><br/>\n</code></pre>")?
+    assert problems.is_empty()
+    assert blocks[0].kind == .Code("Plain Text") && blocks[0].text == core.RichText { text: "if a < b:\n    c\n\n" }
+}
+
+test "columns keep their proportions" {
+    let (blocks, problems) = convert_body("""
+        <div id="$BLOCK" class="column-list"><div class="column" data-notion-column-ratio="0.375"><p>a</p></div><div class="column" style="width: 62.5%"><p>b</p></div></div>
+        <div class="column-list"><div class="column"></div><div class="column" style="width:NaN%"></div></div>
+        """)?
+    let kinds: Vec<core.BlockKind> = [b.kind.clone() for b in blocks]
+    assert kinds == [.Columns, .Column(0.375), .Paragraph, .Column(0.625), .Paragraph, .Columns, .Column(0.5), .Column(0.5)]
+    assert blocks[1].parent == .Some(block_id(BLOCK)) && blocks[2].parent == .Some(blocks[1].id)
+    assert problems == [.Dropped("div.column[style]"), .Dropped("div.column[style]")]
+}
+
+test "misplaced columns don't break the page" {
+    let (blocks, problems) = convert_body("<div class=\"column\"><p>a</p></div><div class=\"column-list\"><p>b</p></div><div class=\"column-list\"><div class=\"column\">c</div><p>d</p></div>")?
+    assert [b.text.text.clone() for b in blocks] == ["a", "b", "", "", "c", "d"]
+    assert problems.contains(.Simplified("div.column")) && problems.contains(.Dropped("div.column-list"))
+}
+
+test "bookmarks" {
+    let html = article(PAGE, "", """
+        <figure id="$BLOCK"><a href="https://example.com/x?a=1&amp;b=2" class="bookmark source"><div class="bookmark-info"><div class="bookmark-text"><div class="bookmark-title">Título</div><div class="bookmark-description">Descrição</div></div><div class="bookmark-href"><img src="icone.png" class="icon bookmark-icon"/>https://example.com</div></div></a></figure>
+        <figure><a href="javascript:alert(1)" class="bookmark source"><div class="bookmark-title">não</div></a></figure>
+        """)
+    let (result, _) = checked([("a.html", html)], ["icone.png"], [])?
+    let blocks = blocks_of(result)
+    assert blocks[0].kind == .Bookmark {
+        url: "https://example.com/x?a=1&b=2", title: "Título", description: "Descrição", favicon: .Some(result.assets[0].hash.clone())
+    }
+    assert blocks[1].kind == .Paragraph && blocks[1].text == core.RichText { text: "não" }
+    assert problems_of(result).contains(.Link("javascript:alert(1)"))
+}
+
+test "images are assets, and the ones that aren't in the export stay as text" {
+    let html = article(PAGE, "", """
+        <figure class="image" id="$BLOCK"><a href="fotos/a.png"><img src="fotos/a.png"/></a><figcaption>le<b>genda</b></figcaption></figure>
+        <figure class="image"><img src="fotos/igual.png"/></figure>
+        <figure class="image"><img src="https://example.com/b.png"/><figcaption>longe</figcaption></figure>
+        <figure class="image"><img src="fotos/c.png"/></figure>
+        """)
+    let export = Export { pages: [HtmlFile { path: "a.html", html: move html }] }
+    export.images.insert("fotos/a.png", std.bytes.of_str("abc"))
+    export.images.insert("fotos/igual.png", std.bytes.of_str("abc"))
+    let result = convert(move export, NOW)?
+    let blocks = blocks_of(result)
+    let hash = core.AssetHash.parse("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+    assert result.assets.len() == 1 && result.assets[0].hash == hash
+    assert blocks[0].kind == .Image(hash.clone()) && blocks[1].kind == .Image(hash.clone())
+    assert blocks[0].text == core.RichText { text: "legenda", marks: [core.Mark { start: 2, end: 7, style: .Bold }] }
+    assert blocks[2].text == core.RichText {
+        text: "longe\nhttps://example.com/b.png", marks: [core.Mark { start: 6, end: 31, style: .Link("https://example.com/b.png") }]
+    }
+    assert blocks[3].text.text == "fotos/c.png"
+    assert problems_of(result) == [.RemoteFile("https://example.com/b.png"), .MissingFile("fotos/c.png")]
+}
+
+priv fn mark(start: u64, end: u64, move style: core.Style) -> core.Mark { core.Mark { start, end, style: move style } }
+
+test "text keeps styles, links and colors" {
+    let (blocks, problems) = convert_body("<p class=\"block-color-red\">a<strong>b<em>ç</em></strong><del>d</del><code>e</code><span style=\"border-bottom:0.05em solid\">f</span><mark class=\"highlight-blue\">g<mark class=\"highlight-teal_background\">h</mark><mark class=\"highlight-default\">i</mark></mark><a href=\"https://example.com/\">j</a></p>")?
+    assert problems.is_empty()
+    assert blocks[0].color == .Some(.Red) && blocks[0].text.text == "abçdefghij"
+    assert blocks[0].text.marks == [
+        mark(1, 4, .Bold), mark(2, 4, .Italic), mark(4, 5, .Strike), mark(5, 6, .Code), mark(6, 7, .Underline), mark(7, 9, .Color(.Blue))
+        mark(8, 9, .Background(.Teal)), mark(10, 11, .Link("https://example.com/"))
+    ]
+}
+
+test "a link that can't be opened leaves its text" {
+    let (blocks, problems) = convert_body("<p><a href=\"file:///etc/passwd\">a</a><a href=\"nota.pdf\">b</a><a href=\"#x\">c</a><a>d</a><a href=\"mailto:a@example.com\">e</a></p>")?
+    assert blocks[0].text == core.RichText { text: "abcde", marks: [core.Mark { start: 4, end: 5, style: .Link("mailto:a@example.com") }] }
+    assert problems == [.Link("file:///etc/passwd"), .Link("nota.pdf"), .Link("#x")]
+}
+
+test "links between pages of the export are internal" {
+    let hex = OTHER.replace("-", "")
+    let main = article(PAGE, "Principal", """
+        <figure class="link-to-page" id="$OTHER"><a href="Principal/Filha%20$hex.html"><span class="icon" data-emoji="🌱"></span>Filha</a></figure>
+        <figure class="link-to-page" id="$BLOCK"><a href="Principal/Filha%20$hex.html">Filha</a></figure>
+        <p><a href="Principal/Filha%20$hex.html"><span class="icon" data-emoji="🌱"></span>Filha</a> <a href="https://www.notion.so/Filha-$hex#abc">aqui</a></p>
+        """)
+    let (result, w) = checked([("Principal.html", main), ("Principal/Filha $hex.html", article(OTHER, "Filha", "<p><a href=\"../Principal.html\">Principal</a></p>"))], [], [])?
+    assert w.pages.get(page_id(OTHER))?.parent == .Page(page_id(PAGE))
+    let blocks = blocks_of(result)
+    assert blocks[0].kind == .Subpage(page_id(OTHER)) && blocks[0].id == block_id(OTHER)
+    assert blocks[1].kind == .PageLink(page_id(OTHER)) && blocks[1].id == block_id(BLOCK)
+    assert blocks[2].text == core.RichText { text: "Filha aqui", marks: [
+        core.Mark { start: 0, end: 5, style: .Mention(page_id(OTHER)) }, core.Mark { start: 6, end: 10, style: .Mention(page_id(OTHER)) }
+    ] }
+    assert blocks[3].text.marks == [core.Mark { start: 0, end: 9, style: .Mention(page_id(PAGE)) }]
+    assert problems_of(result) == [.Link("https://www.notion.so/Filha-$hex#abc"), .LinkText("aqui")]
+}
+
+test "pages that aren't in the export are reported, and a subpage is created with its title and icon" {
+    let hex = THIRD.replace("-", "")
+    let html = article(PAGE, "", """
+        <figure class="block-color-teal_background link-to-page" id="$OTHER"><a href="https://app.notion.com/p/x?pvs=1" data-notion-page-id="$OTHER"><span class="icon" data-emoji="🌱"></span>Filha</a></figure>
+        <figure class="link-to-page" id="$BLOCK"><a href="Outra%20$hex.html">Outra</a></figure><p><a href="https://app.notion.com/p/Outra-$hex">Outra</a><a href="Outra%20$hex.html">Outra</a></p>
+        """)
+    let (result, w) = checked([("a.html", html)], [], [])?
+    let child = w.pages.get(page_id(OTHER))?
+    assert child.title == "Filha" && child.icon == .Some(.Emoji("🌱")) && child.parent == .Page(page_id(PAGE))
+    let blocks = blocks_of(result)
+    assert blocks[0].kind == .Subpage(page_id(OTHER)) && blocks[0].background == .Some(.Teal)
+    assert blocks[1].kind == .PageLink(page_id(THIRD)) && blocks[1].text.text == "Outra"
+    assert blocks[2].text.marks == [
+        core.Mark { start: 0, end: 5, style: .Link("https://app.notion.com/p/Outra-$hex") }, core.Mark { start: 5, end: 10, style: .Mention(page_id(THIRD)) }
+    ]
+    assert problems_of(result) == [.MissingPage(page_id(OTHER)), .MissingPage(page_id(THIRD)), .MissingPage(page_id(THIRD)), .MissingPage(page_id(THIRD))]
+    assert result.issues[0].place.block == .Some(block_id(OTHER))
+}
+
+priv fn link(id: str) -> str { "<figure class=\"link-to-page\" id=\"$id\"><a href=\"x\" data-notion-page-id=\"$id\">x</a></figure>" }
+
+test "pages inside each other don't make a cycle" {
+    let (_, w) = checked([
+        ("a.html", article(PAGE, "a", "${link(OTHER)}${link(PAGE)}")), ("b.html", article(OTHER, "b", "${link(PAGE)}${link(THIRD)}"))
+        ("c.html", article(THIRD, "c", link(THIRD)))
+    ], [], [])?
+    assert w.pages.get(page_id(PAGE))?.parent == .Root
+    assert w.pages.get(page_id(OTHER))?.parent == .Page(page_id(PAGE)) && w.pages.get(page_id(THIRD))?.parent == .Page(page_id(OTHER))
+}
+
+priv fn table(id: str, title: str, row: str) -> str {
+    "<div id=\"$id\" class=\"collection-content\"><h4 class=\"collection-title\">$title</h4><table class=\"collection-content\"><thead><tr><th>Área</th><th><span class=\"icon property-icon\"></span>Nome</th></tr></thead><tbody><tr id=\"$row\"><td>x</td><td class=\"cell-title\"><a href=\"x\">Linha</a></td></tr></tbody></table><br/></div>"
+}
+
+test "an inline database keeps its place and id, and its rows are left for the CSV" {
+    let hex = BLOCK.replace("-", "")
+    let html = article(PAGE, "", "<p>antes</p>${table(BLOCK, "Cursos: 1/2", OTHER)}<p>depois</p>")
+    let (result, w) = checked([("a.html", html), ("a/Cursos/Linha.html", article(OTHER, "Linha", ""))], [], ["a/Cursos 1 2 $hex.csv"])?
+    let database = database_id_of(BLOCK)
+    let blocks = blocks_of(result)
+    assert blocks[1].kind == .Database { database, full_page: false } && blocks[1].id == block_id(BLOCK)
+    assert blocks[0].order < blocks[1].order && blocks[1].order < blocks[2].order
+    let saved = w.databases.get(database)?
+    assert saved.title == "Cursos: 1/2" && saved.page == page_id(PAGE)
+    assert w.properties.values_view().len() == 1 && w.properties.values_view()[0].name == "Nome"
+    assert w.pages.get(page_id(OTHER))?.parent == .Database(database)
+    assert problems_of(result) == [.Rows { database, count: 1 }, .UnusedFile]
+}
+
+test "the name of the CSV tells which database a view shows" {
+    let hex = OTHER.replace("-", "")
+    let html = article(PAGE, "", "${table(BLOCK, "| Cursos", THIRD)}<figure class=\"link-to-page\" id=\"$OTHER\"><a href=\"x\" data-notion-page-id=\"$OTHER\">| Cursos</a></figure>")
+    let (result, w) = checked([("a.html", html)], [], ["Cursos $hex.csv", "Cursos ${hex}_all.csv"])?
+    let database = database_id_of(OTHER)
+    assert [b.kind.clone() for b in blocks_of(result)] == [
+        core.BlockKind.Database { database, full_page: false }, core.BlockKind.Database { database, full_page: true }
+    ]
+    assert w.databases.len() == 1 && w.pages.len() == 1
+}
+
+test "a database shown twice has what both places tell" {
+    let hex = BLOCK.replace("-", "")
+    let link = "<figure class=\"link-to-page\" id=\"$BLOCK\"><a href=\"x\" data-notion-page-id=\"$BLOCK\"><span class=\"icon\">🌱</span>Cursos</a></figure>"
+    for body in ["$link${table(OTHER, "Cursos", THIRD)}", "${table(OTHER, "Cursos", THIRD)}$link"] {
+        let (_, w) = checked([("a.html", article(PAGE, "", body))], [], ["Cursos $hex.csv"])?
+        assert w.databases.len() == 1 && w.databases.get(database_id_of(BLOCK))?.icon == .Some(.Emoji("🌱"))
+        assert w.properties.values_view()[0].name == "Nome"
+    }
+}
+
+test "without a CSV, a database has the id of its block" {
+    let (result, w) = checked([("a.html", article(PAGE, "", table(BLOCK, "Cursos", OTHER)))], [], [])?
+    assert w.databases.contains(database_id_of(BLOCK))
+    assert problems_of(result).contains(.UnknownDatabase(database_id_of(BLOCK)))
+}
+
+test "what has no equivalent keeps its text and is reported" {
+    let (blocks, problems) = convert_body("""
+        <table class="simple-table"><tbody>
+        <tr><td>a</td> <td>b</td></tr>
+        <tr><td>c</td><td>d</td></tr></tbody></table>
+        <figure><div class="source"><a href="https://example.com/v">vídeo</a></div></figure>
+        <p>E <span class="notion-text-equation-token"><span class="katex"><annotation encoding="x">x^2</annotation>x2</span></span></p>
+        <nav class="table_of_contents"></nav><p class="block-color-mauve">x</p><iframe src="https://example.com"></iframe>
+        <div class="synced"><p>y</p></div>solto
+        """)?
+    assert [b.text.text.clone() for b in blocks] == ["a\tb\nc\td", "vídeo", "E x^2", "x", "y", "solto"]
+    assert problems == [
+        .Simplified("table.simple-table"), .Simplified("figure"), .Simplified("span.notion-text-equation-token"), .Dropped("nav.table_of_contents")
+        .Dropped("p.block-color-mauve"), .Dropped("iframe"), .Dropped("div.synced")
+    ]
+}
+
+test "blocks without an id get one that changes elsewhere don't affect" {
+    let before = convert_body("<ul><li>a<p>b</p></li></ul><p>c</p>")?.0
+    let after = convert_body("<h1 id=\"$BLOCK\">novo</h1><ul><li>a<p>b</p></li></ul><p>c</p><p>d</p>")?.0
+    assert [b.id for b in before] == [after[1].id, after[2].id, after[3].id]
+    let ids: Set<core.BlockId> = Set.new()
+    for b in after { assert ids.insert(b.id) }
+    // Fixed, because a page imported by an earlier version has to be recognized.
+    assert derived_id(parse_uuid(PAGE) ?? std.Uuid.nil(), "block/0").text() == before[0].id.uuid.text()
+    assert before[0].id.uuid.version() == 8
+}
+
+test "an id used twice is given once" {
+    let (blocks, problems) = convert_body("<p id=\"$BLOCK\">a</p><p id=\"$BLOCK\">b</p>")?
+    assert blocks[0].id == block_id(BLOCK) && blocks[1].id != blocks[0].id
+    assert problems == [.DuplicateId(block_id(BLOCK))]
+}
+
+test "files that aren't pages, are the same page or weren't used are reported" {
+    let (result, w) = checked([
+        ("a.html", article(PAGE, "a", "")), ("b.html", article(PAGE, "b", "")), ("index.html", "<ul><li>a</li></ul>"), ("vazio.html", "")
+    ], ["sobra.png"], ["dados.csv"])?
+    assert w.pages.len() == 1 && w.pages.get(page_id(PAGE))?.title == "a"
+    let found: Vec<(str, Problem)> = [(i.place.file.clone(), i.problem.clone()) for i in result.issues]
+    assert found == [
+        ("b.html", .DuplicatePage(page_id(PAGE))), ("index.html", .NotPage), ("vazio.html", .NotPage), ("dados.csv", .UnusedFile), ("sobra.png", .UnusedFile)
+    ]
+}
+
+test "paths can't leave the export" {
+    for src in ["../fora.png", "a/../../fora.png", "/etc/fora.png", "%2e%2e/fora.png", "file:///fora.png", "..\\fora.png", "x/%2Fetc/../../../fora.png"] {
+        let (result, _) = checked([("p.html", article(PAGE, "", "<figure class=\"image\"><img src=\"$src\"/></figure>"))], ["fora.png"], [])?
+        assert result.assets.is_empty()
+        assert problems_of(result) == [.OutsideFile(src.clone()), .UnusedFile]
+    }
+    assert local_path("a/b.html", "../c.png?x#y") == .Some("c.png")
+    assert local_path("a/b.html", "./d%20e.png") == .Some("a/d e.png")
+}
+
+test "malformed HTML is reported and the rest of the page is kept" {
+    let (blocks, problems) = convert_body("<p>a <b>b</p></i><p>c &bogus; &#0; 1 < 2</p>")?
+    assert [b.text.text.clone() for b in blocks] == ["a b", "c &bogus; � 1 < 2"]
+    assert problems == [.Malformed("b"), .Malformed("i")]
+
+    for end in ["<p>x", "<p>x</p><p a=\"", "<p>x</p><!-- ", "<p>x</p><script>", "<p>x</p></"] {
+        let (result, _) = checked([("a.html", "<article id=\"$PAGE\">$end")], [], [])?
+        assert blocks_of(result)[0].text.text == "x"
+        assert problems_of(result).any({ p => p is .Malformed(_) })
+    }
+}
+
+priv fn nested(depth: u64) -> str {
+    "<article>${std.text.join(["<div>" for _ in 0..depth], "")}x${std.text.join(["</div>" for _ in 0..depth], "")}</article>"
+}
+
+test "nesting has a limit" {
+    let (result, _) = checked([("a.html", nested(250))], [], [])?
+    assert blocks_of(result)[0].text.text == "x" && result.issues.is_empty()
+    let (deep, _) = checked([("a.html", nested(100_000))], [], [])?
+    assert deep.records.is_empty() && problems_of(deep) == [.TooDeep]
 }

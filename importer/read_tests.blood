@@ -1,0 +1,41 @@
+namespace importer
+
+test "an export is read from its folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/export/fotos")?
+        std.sys.write_text("/export/a.html", "<article>")?
+        std.sys.write_text("/export/fotos/B.HTM", "b")?
+        std.sys.write_text("/export/fotos/c.PNG", "c")?
+        std.sys.write_text("/export/dados.csv", "d")?
+        std.sys.Fs.write("/export/torto.html", [255, 'x'])?
+        let export = read_export("/export")?
+        let pages = [(p.path.clone(), p.html.clone()) for p in export.pages]
+        pages.sort()
+        assert pages == [("a.html", "<article>"), ("fotos/B.HTM", "b"), ("torto.html", "�x")]
+        assert export.images.len() == 1 && export.images.get("fotos/c.PNG")? == std.bytes.of_str("c")
+        assert export.others == ["dados.csv"]
+        assert export.issues == [Issue { place: Place { file: "torto.html" }, problem: .Encoding }]
+    }
+}
+
+test "links are reported and never followed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/export")?
+        std.sys.Fs.make_dir_all("/fora")?
+        std.sys.write_text("/fora/segredo.png", "segredo")?
+        std.sys.Fs.symlink("/fora/segredo.png", "/export/a.png")?
+        std.sys.Fs.symlink("/fora", "/export/pasta")?
+        std.sys.Fs.symlink("/export", "/export/volta")?
+        let export = read_export("/export")?
+        assert export.images.is_empty() && export.others.is_empty()
+        assert [i.place.file.clone() for i in export.issues] == ["a.png", "pasta", "volta"]
+        for i in export.issues { assert i.problem == .SymbolicLink }
+    }
+}
+
+test "a folder that doesn't exist is an error" {
+    provide { std.sys.MemFs } {
+        let read: Option<Export> = try read_export("/nada")
+        assert read.is_none()
+    }
+}
