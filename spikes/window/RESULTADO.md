@@ -35,7 +35,7 @@ Clique no campo e digite `ação, você, à, ü`. O texto aparece embaixo do cam
 ## Limites
 
 - **`ç` depende do locale:** em `en_US.UTF-8`, quem usa `´` + `c` precisa de uma regra em `~/.XCompose`. O host do `ui` lê esse arquivo por meio da libxkbcommon.
-- **CI:** qualquer dependência `.Blood` exige `blood pkg fetch` antes de `blood check`; sem isso, os três comandos falham em uma máquina limpa.
+- **CI:** qualquer dependência `.Blood` exige `blood pkg fetch` antes de `blood check`; sem isso, os três comandos falham em uma máquina limpa. O workflow já executa esse passo.
 - **Sem os headers gráficos**, o build passa, mas o programa sai com código 2 ao abrir a janela.
 - O tamanho pedido (480 x 260) é ignorado quando o Hyprland organiza a janela em tiling.
 - A classe da janela é derivada do título (`blotion-spike:-janela`), o que afeta regras do Hyprland.
@@ -43,4 +43,4 @@ Clique no campo e digite `ação, você, à, ü`. O texto aparece embaixo do cam
 
 ## Recomendação
 
-Seguir com `pkg/ui` como dependência `.Blood`, sem cópia no repositório, se o teste manual passar. Antes de integrar, incluir `blood pkg fetch` na CI.
+Seguir com `pkg/ui` como dependência `.Blood`, sem cópia no repositório, se o teste manual passar.
