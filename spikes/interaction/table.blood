@@ -1,0 +1,104 @@
+namespace interaction.table
+
+pub const ROWS: u64 = 10_000
+pub const COLS: u64 = 8
+pub const ROW_H: f32 = 32.0
+pub const HEAD_H: f32 = 32.0
+pub const BAR_H: f32 = 14.0
+pub const FROZEN_W: f32 = 220.0
+pub const CELL_W: f32 = 340.0
+
+pub struct Table { pub cells: Vec<str> = [], pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+/// What part of the columns after the frozen one shows at offset `x`: cells `first..end`, with `cut` points
+/// of the first one hidden.
+@derive(Copy, Eq, Show)
+pub struct Span { pub first: u64, pub end: u64, pub cut: f32 }
+
+pub fn demo() -> Table {
+    let t = Table {}
+    for r in 0..ROWS {
+        t.cells.push("Página ${r + 1}")
+        for c in 1..COLS { t.cells.push("Linha ${r + 1}, coluna ${c + 1}") }
+    }
+    t
+}
+
+pub fn most_x(w: f32) -> f32 { std.num.max((COLS - 1).to_f32() * CELL_W - (w - FROZEN_W), 0.0) }
+
+pub fn most_y(h: f32) -> f32 { std.num.max(ROWS.to_f32() * ROW_H - (h - HEAD_H - BAR_H), 0.0) }
+
+pub fn Table.scroll(mut t: Table, dx: f32, dy: f32, size: ui.Size) {
+    t.x = std.num.clamp(t.x + dx, 0.0, most_x(size.w))
+    t.y = std.num.clamp(t.y + dy, 0.0, most_y(size.h))
+}
+
+pub fn span(x: f32, w: f32) -> Span {
+    let first = (x / CELL_W).to_u64()
+    let end = std.num.min(std.f32.ceil((x + w) / CELL_W).to_u64(), COLS - 1)
+    Span { first, end, cut: x - first.to_f32() * CELL_W }
+}
+
+/// Padding cannot be negative, so a cut row is a narrower box whose content is aligned to its right edge.
+priv fn cells(mut v: ui.View<interaction.Msg>, s: Span, cell: ui.StyleId, text: |u64| -> str) {
+    let w = (s.end - s.first).to_f32() * CELL_W
+    v.col("cut", ui.Box { w: .Fixed(w - s.cut), h: .Fixed(ROW_H), align: .End }) { mut v =>
+        v.row("cells", ui.Box { w: .Fixed(w), h: .Fixed(ROW_H) }) { mut v =>
+            for c in s.first..s.end {
+                v.col_ix(c, ui.Box { w: .Fixed(CELL_W), h: .Fixed(ROW_H), style: cell }) { mut v => v.label(text(c + 1)) }
+            }
+        }
+    }
+}
+
+pub fn draw(t: Table, mut v: ui.View<interaction.Msg>, size: ui.Size) {
+    let theme = ui.Theme.dark()
+    let cell = v.style(ui.Style { border: .Some(theme.border), border_w: 0.5, pad: ui.Insets.xy(8.0, 7.0) })
+    let head = v.style(ui.Style { bg: .Some(theme.surface), clip_children: true })
+    let x = std.num.min(t.x, most_x(size.w))
+    let y = std.num.min(t.y, most_y(size.h))
+    let w = std.num.max(size.w - FROZEN_W, 1.0)
+    let body_h = std.num.max(size.h - HEAD_H - BAR_H, 0.0)
+    let s = span(x, w)
+    let first = (y / ROW_H).to_u64()
+    let end = std.num.min(((y + body_h) / ROW_H).to_u64() + 1, ROWS)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - y, sticky: .None, count: ROWS }
+    v.col("table", ui.Box { h: .Fixed(size.h) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD_H), style: head }) { mut v =>
+            v.col("frozen", ui.Box { w: .Fixed(FROZEN_W), h: .Fill, style: cell }) { mut v => v.label("Nome") }
+            v.col("rest", ui.Box { h: .Fill, style: head }) { mut v => cells(mut v, s, cell) { c => "Coluna ${c + 1}" } }
+        }
+        v.row("body", ui.Box { h: .Fixed(body_h) }) { mut v =>
+            v.list("frozen", ui.Box { w: .Fixed(FROZEN_W), h: .Fill }, at) { mut v =>
+                for r in first..end {
+                    v.col_ix(r, ui.Box { h: .Fixed(ROW_H), style: cell }) { mut v => v.label(t.cells[r * COLS]) }
+                }
+            }
+            v.list("rest", ui.Box { h: .Fill }, at) { mut v =>
+                for r in first..end {
+                    v.col_ix(r, ui.Box { h: .Fixed(ROW_H) }) { mut v =>
+                        cells(mut v, s, cell) { c => t.cells[r * COLS + c].clone() }
+                    }
+                }
+            }
+        }
+        let most = most_x(size.w)
+        if most > 0.0 {
+            let thumb_w = std.num.max(w * w / (w + most), 32.0)
+            let travel = w - thumb_w
+            let left = FROZEN_W + travel * x / most
+            let thumb = v.style(ui.Style { bg: .Some(theme.subtle), hover_bg: .Some(theme.text), radius: 5.0 })
+            v.row("bar", ui.Box { h: .Fixed(BAR_H), pad: ui.Insets { left, top: 2.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+                v.rect("thumb", ui.Box { w: .Fixed(thumb_w), h: .Fixed(BAR_H - 4.0), style: thumb })
+                v.on_drag { e =>
+                    if e.kind is .Move { .Some(.ScrollTable { dx: (e.rect.x + e.dx - FROZEN_W) / travel * most - x, dy: 0.0, size }) } else { .None }
+                }
+            }
+        }
+    }
+    v.on_input { move e =>
+        if e.kind is .Wheel { dx, dy, .. } {
+            if e.mods.shift { .Send(.ScrollTable { dx: dx + dy, dy: 0.0, size }) } else { .Send(.ScrollTable { dx, dy, size }) }
+        } else { .Pass }
+    }
+}

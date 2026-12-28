@@ -1,0 +1,82 @@
+namespace interaction.bench
+
+priv const WARM_UP: u64 = 30
+priv const FRAMES: u64 = 300
+/// A hidden window may draw slowly or not at all; this ends the phase anyway.
+priv const PHASE_LIMIT_NS: u64 = 15_000_000_000
+
+/// Nanoseconds each frame spent in each stage.
+priv struct Times { input: Vec<u64> = [], step: Vec<u64> = [], cpu: Vec<u64> = [], present: Vec<u64> = [], total: Vec<u64> = [] }
+
+priv fn report(label: str, move ns: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    ns.sort()
+    let n = ns.len()
+    let (mid, p95, p99, worst) = (ns[n / 2] / 1000, ns[n * 95 / 100] / 1000, ns[n * 99 / 100] / 1000, ns[n - 1] / 1000)
+    std.sys.Stdio.write_out("  $label: mediana $mid us, p95 $p95 us, p99 $p99 us, pior $worst us\n")?
+}
+
+/// Processor time of the whole process, driver threads included, in units of 10 ms.
+priv fn process_ticks() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let fields = std.sys.Fs.read_text("/proc/self/stat")?.split(" ")
+    std.num.parse_u64(fields[13])? + std.num.parse_u64(fields[14])?
+}
+
+/// Scrolls the table by `dx, dy` every frame and prints what the frames cost.
+priv fn phase(label: str, dx: f32, dy: f32, mut sh: ui.Window, mut scene: ui.Scene<interaction.Msg>, mut s: interaction.State) needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(32, empty)
+    let t = Times {}
+    let begin = std.perf.now_ns()
+    let last = begin
+    let sign: f32 = 1.0
+    let ticks: u64 = 0
+    for i in 0..WARM_UP + FRAMES {
+        if std.perf.now_ns() - begin > PHASE_LIMIT_NS { break }
+        let into: [ui.engine.HostEvent] = events.items.slice_mut(0, 32)
+        if !sh.poll_inputs_with(0, mut into, mut scene, mut s, ui.OutlineText {}, interaction.draw, interaction.on) { break }
+        let (x, y) = (s.table.x, s.table.y)
+        let a = std.perf.now_ns()
+        scene.input_with(mut s, .Wheel { x: 600.0, y: 300.0, dx: dx * sign, dy: dy * sign }, interaction.draw, interaction.on)
+        let b = std.perf.now_ns()
+        let kind = scene.step_host_with(s, mut sh, interaction.draw)
+        let c = std.perf.now_ns()
+        let _ = sh.present(mut scene, kind, true)
+        let d = std.perf.now_ns()
+        if s.table.x == x && s.table.y == y { sign = -sign }
+        if i == WARM_UP { ticks = process_ticks()? }
+        if i >= WARM_UP {
+            t.input.push(b - a)
+            t.step.push(c - b)
+            t.cpu.push(c - a)
+            t.present.push(d - c)
+            t.total.push(d - last)
+        }
+        last = d
+    }
+    let size = scene.slab.v.vp()
+    let used = process_ticks()? - ticks
+    std.sys.Stdio.write_out("$label: ${t.total.len()} quadros, ${scene.slab.v.node_count()} nós, janela de ${size.w} x ${size.h}\n")?
+    if t.total.is_empty() { return }
+    std.sys.Stdio.write_out("  CPU de todo o processo, média por quadro: ${used * 10_000 / t.total.len()} us\n")?
+    report("entrada (evento e estado)", std.mem.take(mut t.input))?
+    report("passo (draw, layout, codificação)", std.mem.take(mut t.step))?
+    report("CPU do app (entrada + passo)", std.mem.take(mut t.cpu))?
+    report("present (envio à GPU e espera do vsync)", std.mem.take(mut t.present))?
+    report("intervalo entre quadros", std.mem.take(mut t.total))?
+}
+
+/// `blood run --release interaction.bench.main`; keep the window visible while it runs.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, ui.WindowHost } {
+        let sh = ui.Window.open(1040.0, 640.0, "Blotion spike: interaction bench", ui.tokens.Theme.Dark, .Standard {})
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        let s = interaction.demo()
+        s.show_table = true
+        let scene = ui.Scene.new<interaction.Msg>(1040.0, 640.0)
+        phase("Vertical, 72 pt por quadro", 0.0, 72.0, mut sh, mut scene, mut s)?
+        phase("Horizontal, 24 pt por quadro", 24.0, 0.0, mut sh, mut scene, mut s)?
+        phase("Salto, 40 linhas por quadro", 0.0, 1280.0, mut sh, mut scene, mut s)?
+    }
+    0
+}

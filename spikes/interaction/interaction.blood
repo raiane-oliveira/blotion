@@ -1,0 +1,56 @@
+namespace interaction
+
+pub const TOP_H: f32 = 44.0
+
+@derive(Copy)
+pub enum Msg {
+    Show { table: bool }
+    Grab { p: interaction.board.Point }
+    Drag { p: interaction.board.Point }
+    Drop
+    Cancel
+    ScrollColumn { p: interaction.board.Point, dy: f32 }
+    ScrollTable { dx: f32, dy: f32, size: ui.Size }
+}
+
+pub struct State {
+    pub board: interaction.board.Board
+    pub table: interaction.table.Table
+    pub show_table: bool = false
+}
+
+pub fn demo() -> State { State { board: interaction.board.demo(), table: interaction.table.demo() } }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let size = ui.Size { w: v.width(), h: std.num.max(v.height() - TOP_H, 0.0) }
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    let tab = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 5.0) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(TOP_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+            v.button_styled("board", "Board", tab, .Show { table: false })
+            v.button_styled("table", "Table", tab, .Show { table: true })
+        }
+        if s.show_table { interaction.table.draw(s.table, mut v, size) } else { interaction.board.draw(s.board, mut v, size.h) }
+    }
+    v.key(.Escape, ui.Mods {}, .Cancel)
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Show { table } => s.show_table = table
+        .Grab { p } => s.board.grab(p)
+        .Drag { p } => s.board.drag_to(p)
+        .Drop => s.board.drop()
+        .Cancel => s.board.drag = .None
+        .ScrollColumn { p, dy } => s.board.scroll(p, dy)
+        .ScrollTable { dx, dy, size } => s.table.scroll(dx, dy, size)
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Blotion spike: interaction", 1040.0, 640.0, demo(), draw, on)
+    }
+}
