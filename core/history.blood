@@ -1,0 +1,83 @@
+namespace core
+
+/// How long after a keystroke, in nanoseconds, the next one still joins its step.
+pub const TYPING_PAUSE: i64 = 1_000_000_000
+
+/// An operation that was applied and the one that undoes it.
+@derive(Eq)
+pub struct Change { pub operation: Operation, pub inverse: Operation }
+
+@derive(Copy, Eq)
+priv struct Typing { block: BlockId, at: std.time.Timestamp }
+
+/// The steps that can be undone and redone. Each function that changes the workspace returns the
+/// changes it made, in order; if one of them fails, the workspace and the history stay as they were.
+pub struct History {
+    priv done: Vec<Vec<Change>> = []
+    priv undone: Vec<Vec<Change>> = []
+    /// The last keystroke, while the last step is still open to the next one.
+    priv typing: Option<Typing> = .None
+}
+
+/// Applies `operations` as one step.
+pub fn History.apply(mut h: History, mut w: Workspace, move operations: Vec<Operation>) -> Vec<Change> fails { Error } {
+    let changes = apply_all(mut w, move operations)?
+    if changes.is_empty() { return changes }
+    h.done.push(changes.clone())
+    h.undone = []
+    h.typing = .None
+    changes
+}
+
+/// Changes the text of a block as part of the previous step, if that was typing in the same block
+/// less than `TYPING_PAUSE` ago, or as a new step.
+pub fn History.type_text(
+    mut h: History, mut w: Workspace, block: BlockId, move text: RichText, at: std.time.Timestamp
+) -> Vec<Change> fails { Error } {
+    let changes = apply_all(mut w, [.EditBlock { block, edit: .Text(move text), at }])?
+    let joins = h.typing is .Some(last) && last.block == block && at.ns >= last.at.ns && at.ns - last.at.ns < TYPING_PAUSE
+    if joins {
+        let last = h.done.len() - 1
+        h.done[last][0].operation = changes[0].operation.clone()
+    } else {
+        h.done.push(changes.clone())
+    }
+    h.undone = []
+    h.typing = .Some(Typing { block, at })
+    changes
+}
+
+/// Undoes the last step. Without one, there are no changes.
+pub fn History.undo(mut h: History, mut w: Workspace) -> Vec<Change> fails { Error } {
+    if h.done.is_empty() { return [] }
+    let step = h.done[h.done.len() - 1]
+    let changes = apply_all(mut w, [step[step.len() - 1 - i].inverse.clone() for i in 0..step.len()])?
+    if (try h.done.pop()).ok() is .Some(undone) { h.undone.push(move undone) }
+    h.typing = .None
+    changes
+}
+
+/// Applies again the last step undone. Without one, there are no changes.
+pub fn History.redo(mut h: History, mut w: Workspace) -> Vec<Change> fails { Error } {
+    if h.undone.is_empty() { return [] }
+    let step = h.undone[h.undone.len() - 1]
+    let changes = apply_all(mut w, [c.operation.clone() for c in step])?
+    if (try h.undone.pop()).ok() is .Some(redone) { h.done.push(move redone) }
+    h.typing = .None
+    changes
+}
+
+/// Applies every operation or, if one fails, none.
+priv fn apply_all(mut w: Workspace, move operations: Vec<Operation>) -> Vec<Change> fails { Error } {
+    let changes: Vec<Change> = []
+    for operation in move operations {
+        let inverse = w.apply(operation.clone()) catch {
+            e => {
+                while (try changes.pop()).ok() is .Some(change) { w.apply(move change.inverse)? }
+                fail e
+            }
+        }
+        changes.push(Change { operation: move operation, inverse: move inverse })
+    }
+    changes
+}

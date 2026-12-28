@@ -1,0 +1,494 @@
+namespace core
+
+priv fn page_id(n: u64) -> PageId { PageId { uuid: std.Uuid.v7_from(n, 0, 0) } }
+priv fn block_id(n: u64) -> BlockId { BlockId { uuid: std.Uuid.v7_from(n, 0, 0) } }
+priv fn time(n: i64) -> std.time.Timestamp { std.time.Timestamp { ns: n } }
+priv fn plain(text: str) -> RichText { RichText { text: text.clone() } }
+
+priv fn new_page(n: u64, parent: Parent, order: str) -> Page fails { Error } {
+    Page { id: page_id(n), parent, order: OrderKey.parse(order)?, title: "Página $n", created_at: time(1), edited_at: time(1) }
+}
+
+priv fn new_block(n: u64, page: u64, parent: Option<BlockId>, order: str, move kind: BlockKind) -> Block fails { Error } {
+    Block { id: block_id(n), page: page_id(page), parent, order: OrderKey.parse(order)?, kind: move kind, text: plain("Bloco $n") }
+}
+
+/// Page 1 holds page 2, which holds page 3. In page 1, block 1 is a toggle with 2 inside and 3
+/// inside 2; block 4 is a `Columns` with the columns 5 and 6, and 7 inside 5; block 8 shows page 2.
+priv fn sample() -> Workspace fails { Error } {
+    let w = Workspace {}
+    w.apply(.CreatePage(new_page(1, .Root, "A")?))?
+    w.apply(.CreatePage(new_page(2, .Page(page_id(1)), "A")?))?
+    w.apply(.CreatePage(new_page(3, .Page(page_id(2)), "A")?))?
+    w.apply(.CreateBlock {
+        block: new_block(1, 1, .None, "A", .Toggle)?
+        inside: [
+            new_block(2, 1, .Some(block_id(1)), "A", .Bulleted)?
+            new_block(3, 1, .Some(block_id(2)), "A", .Paragraph)?
+        ]
+        at: time(2)
+    })?
+    w.apply(.CreateBlock {
+        block: new_block(4, 1, .None, "B", .Columns)?
+        inside: [
+            new_block(5, 1, .Some(block_id(4)), "A", .Column(1.0))?
+            new_block(6, 1, .Some(block_id(4)), "B", .Column(2.0))?
+            new_block(7, 1, .Some(block_id(5)), "A", .Paragraph)?
+        ]
+        at: time(2)
+    })?
+    w.apply(.CreateBlock { block: new_block(8, 1, .None, "C", .Subpage(page_id(2)))?, inside: [], at: time(2) })?
+    w
+}
+
+/// Applies `operation`, checks that its inverse restores the workspace and that the inverse of the
+/// inverse applies it again, and leaves it applied.
+priv fn assert_applies(mut w: Workspace, move operation: Operation) fails { Error } {
+    let before = w.clone()
+    let inverse = w.apply(move operation)?
+    let after = w.clone()
+    assert after != before
+    let again = w.apply(move inverse)?
+    assert w == before
+    w.apply(move again)?
+    assert w == after
+}
+
+priv fn assert_refused(mut w: Workspace, error: Error, move operation: Operation) {
+    let before = w.clone()
+    assert (try w.apply(move operation)).err() == .Some(error)
+    assert w == before
+}
+
+test "a page is created, edited, moved, deleted, restored and erased" {
+    let w = sample()?
+    let id = page_id(4)
+    assert_applies(mut w, .CreatePage(new_page(4, .Page(page_id(1)), "B")?))?
+    assert_applies(mut w, .EditPage { page: id, edit: .Title("Leituras"), at: time(5) })?
+    assert_applies(mut w, .EditPage { page: id, edit: .Icon(.Some(.Emoji("📚"))), at: time(6) })?
+    let cover = AssetHash.parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    assert_applies(mut w, .EditPage { page: id, edit: .Cover(.Some(move cover)), at: time(7) })?
+    assert_applies(mut w, .EditPage { page: id, edit: .Font(.Mono), at: time(8) })?
+    assert_applies(mut w, .EditPage { page: id, edit: .Width(.Full), at: time(9) })?
+    assert_applies(mut w, .MovePage { page: id, parent: .Page(page_id(3)), order: OrderKey.parse("K")? })?
+    assert_applies(mut w, .DeletePage { page: id, at: time(10) })?
+    let page = w.pages.get(id)?
+    assert page.title == "Leituras" && page.font == .Mono && page.width == .Full
+    assert page.icon.is_some() && page.cover.is_some()
+    assert page.parent == .Page(page_id(3)) && page.order.to_str() == "K"
+    assert page.edited_at == time(9) && page.deleted_at == .Some(time(10))
+    assert_applies(mut w, .RestorePage(id))?
+    assert_applies(mut w, .RemovePage(id))?
+    assert w == sample()?
+}
+
+test "deleting a page takes its child pages to the trash and leaves blocks alone" {
+    let w = sample()?
+    let blocks = w.blocks.clone()
+    assert_applies(mut w, .DeletePage { page: page_id(2), at: time(5) })?
+    assert w.in_trash(page_id(2)) && w.in_trash(page_id(3)) && !w.in_trash(page_id(1))
+    assert w.pages.get(page_id(3))?.deleted_at == .None
+    assert w.blocks == blocks
+    assert_refused(mut w, .Trash, .DeletePage { page: page_id(2), at: time(6) })
+    assert_applies(mut w, .RestorePage(page_id(2)))?
+    assert !w.in_trash(page_id(3))
+    assert_refused(mut w, .Trash, .RestorePage(page_id(2)))
+    assert w == sample()?
+}
+
+test "invalid page operations are refused" {
+    let w = sample()?
+    let order = OrderKey.parse("Z")?
+    assert_refused(mut w, .IdTaken, .CreatePage(new_page(1, .Root, "Z")?))
+    assert_refused(mut w, .OrderTaken, .CreatePage(new_page(9, .Root, "A")?))
+    assert_refused(mut w, .NotFound, .CreatePage(new_page(9, .Page(page_id(8)), "A")?))
+    assert_refused(mut w, .Cycle, .CreatePage(new_page(9, .Page(page_id(9)), "A")?))
+    let database = DatabaseId { uuid: std.Uuid.v7_from(1, 0, 0) }
+    assert_refused(mut w, .NotFound, .CreatePage(new_page(9, .Database(database), "A")?))
+    assert_refused(mut w, .Text, .EditPage { page: page_id(1), edit: .Title("a\0"), at: time(5) })
+    assert_refused(mut w, .Emoji, .EditPage { page: page_id(1), edit: .Icon(.Some(.Emoji("ab"))), at: time(5) })
+    assert_refused(mut w, .NotFound, .EditPage { page: page_id(9), edit: .Font(.Mono), at: time(5) })
+    assert_refused(mut w, .Cycle, .MovePage { page: page_id(1), parent: .Page(page_id(1)), order: order.clone() })
+    assert_refused(mut w, .Cycle, .MovePage { page: page_id(1), parent: .Page(page_id(3)), order: order.clone() })
+    assert_refused(mut w, .Subpage, .MovePage { page: page_id(2), parent: .Root, order: order.clone() })
+    assert_refused(mut w, .OrderTaken, .MovePage { page: page_id(3), parent: .Root, order: OrderKey.parse("A")? })
+    assert_refused(mut w, .PageInUse, .RemovePage(page_id(1)))
+    assert_refused(mut w, .PageInUse, .RemovePage(page_id(2)))
+}
+
+test "a page in the trash keeps its order key" {
+    let w = sample()?
+    w.apply(.DeletePage { page: page_id(1), at: time(5) })?
+    assert_refused(mut w, .OrderTaken, .CreatePage(new_page(9, .Root, "A")?))
+}
+
+test "a block is created, edited, converted, moved and deleted with its descendants" {
+    let w = sample()?
+    let id = block_id(1)
+    let text = RichText { text: "Olá, você", marks: [Mark { start: 0, end: 4, style: .Bold }] }
+    assert_applies(mut w, .EditBlock { block: id, edit: .Text(text.clone()), at: time(5) })?
+    assert_applies(mut w, .EditBlock { block: id, edit: .Color(.Some(.Red)), at: time(6) })?
+    assert_applies(mut w, .EditBlock { block: id, edit: .Background(.Some(.Teal)), at: time(7) })?
+    assert_applies(mut w, .EditBlock { block: id, edit: .Kind(.Todo(true)), at: time(8) })?
+    let block = w.blocks.get(id)?
+    assert block.kind == .Todo(true) && block.text == text
+    assert block.color == .Some(.Red) && block.background == .Some(.Teal)
+    assert w.blocks.get(block_id(2))?.parent == .Some(id)
+
+    assert_applies(mut w, .MoveBlock { block: id, parent: .Some(block_id(7)), order: OrderKey.parse("K")?, at: time(9) })?
+    assert w.blocks.get(id)?.parent == .Some(block_id(7))
+    assert w.pages.get(page_id(1))?.edited_at == time(9)
+
+    assert_applies(mut w, .DeleteBlock { block: block_id(4), at: time(10) })?
+    assert w.blocks.len() == 1 && w.blocks.contains(block_id(8))
+}
+
+test "invalid block operations are refused" {
+    let w = sample()?
+    let at = time(5)
+    let order = OrderKey.parse("Z")?
+    assert_refused(mut w, .IdTaken, .CreateBlock { block: new_block(1, 1, .None, "Z", .Quote)?, inside: [], at })
+    assert_refused(mut w, .OrderTaken, .CreateBlock { block: new_block(20, 1, .None, "A", .Quote)?, inside: [], at })
+    assert_refused(mut w, .NotFound, .CreateBlock { block: new_block(20, 9, .None, "A", .Quote)?, inside: [], at })
+    assert_refused(mut w, .NotFound, .CreateBlock { block: new_block(20, 2, .Some(block_id(1)), "Z", .Quote)?, inside: [], at })
+    assert_refused(mut w, .Text, .EditBlock { block: block_id(1), edit: .Text(plain("a\0")), at })
+    assert_refused(mut w, .Text, .EditBlock { block: block_id(1), edit: .Kind(.Code("a\0")), at })
+    assert_refused(mut w, .NotFound, .EditBlock { block: block_id(20), edit: .Color(.None), at })
+    assert_refused(mut w, .Cycle, .MoveBlock { block: block_id(1), parent: .Some(block_id(1)), order: order.clone(), at })
+    assert_refused(mut w, .Cycle, .MoveBlock { block: block_id(1), parent: .Some(block_id(3)), order: order.clone(), at })
+    assert_refused(mut w, .OrderTaken, .MoveBlock { block: block_id(3), parent: .None, order: OrderKey.parse("A")?, at })
+    assert_refused(mut w, .NotFound, .DeleteBlock { block: block_id(20), at })
+}
+
+test "every descendant of a new block is checked" {
+    let w = sample()?
+    let inside: Vec<(Block, Error)> = [
+        (new_block(20, 1, .Some(block_id(20)), "A", .Quote)?, .IdTaken)
+        (new_block(3, 1, .Some(block_id(20)), "A", .Quote)?, .IdTaken)
+        (new_block(21, 1, .Some(block_id(1)), "Z", .Quote)?, .NotFound)
+        (new_block(21, 1, .None, "Z", .Quote)?, .NotFound)
+        (new_block(21, 2, .Some(block_id(20)), "A", .Quote)?, .NotFound)
+        (new_block(21, 1, .Some(block_id(20)), "A", .Column(1.0))?, .Columns)
+        (new_block(21, 1, .Some(block_id(20)), "A", .Columns)?, .Columns)
+        (new_block(21, 1, .Some(block_id(20)), "A", .Code("\0"))?, .Text)
+        (new_block(21, 1, .Some(block_id(20)), "B", .Quote)?, .OrderTaken)
+    ]
+    for (child, error) in inside {
+        let first = new_block(22, 1, .Some(block_id(20)), "B", .Quote)?
+        assert_refused(mut w, error, .CreateBlock {
+            block: new_block(20, 1, .None, "Z", .Toggle)?
+            inside: [move first, child.clone()]
+            at: time(5)
+        })
+    }
+}
+
+test "columns and their container go together" {
+    let w = sample()?
+    let at = time(5)
+    let order = OrderKey.parse("Z")?
+    assert_refused(mut w, .Columns, .CreateBlock { block: new_block(20, 1, .None, "Z", .Columns)?, inside: [], at })
+    assert_refused(mut w, .Columns, .CreateBlock { block: new_block(20, 1, .None, "Z", .Column(1.0))?, inside: [], at })
+    assert_refused(mut w, .Columns, .CreateBlock { block: new_block(20, 1, .Some(block_id(4)), "Z", .Quote)?, inside: [], at })
+    assert_refused(mut w, .Columns, .MoveBlock { block: block_id(1), parent: .Some(block_id(4)), order: order.clone(), at })
+    assert_refused(mut w, .Columns, .MoveBlock { block: block_id(5), parent: .None, order: order.clone(), at })
+    assert_refused(mut w, .Columns, .EditBlock { block: block_id(1), edit: .Kind(.Columns), at })
+    assert_refused(mut w, .Columns, .EditBlock { block: block_id(4), edit: .Kind(.Quote), at })
+    assert_refused(mut w, .Columns, .EditBlock { block: block_id(5), edit: .Kind(.Quote), at })
+    assert_refused(mut w, .Number, .EditBlock { block: block_id(5), edit: .Kind(.Column(0.0)), at })
+    assert_applies(mut w, .EditBlock { block: block_id(5), edit: .Kind(.Column(3.0)), at })?
+
+    assert_applies(mut w, .DeleteBlock { block: block_id(5), at })?
+    assert_refused(mut w, .Columns, .DeleteBlock { block: block_id(6), at })
+    assert_applies(mut w, .MoveBlock { block: block_id(6), parent: .Some(block_id(4)), order: move order, at })?
+    let other = new_block(20, 1, .None, "Z", .Columns)?
+    let column = new_block(21, 1, .Some(block_id(20)), "A", .Column(1.0))?
+    assert_applies(mut w, .CreateBlock { block: move other, inside: [move column], at })?
+    assert_refused(mut w, .Columns, .MoveBlock { block: block_id(6), parent: .Some(block_id(20)), order: OrderKey.parse("B")?, at })
+    assert_applies(mut w, .DeleteBlock { block: block_id(4), at })?
+}
+
+test "a Subpage block follows the parent of its page and a PageLink points anywhere" {
+    let w = sample()?
+    let at = time(5)
+    assert_refused(mut w, .Subpage, .CreateBlock { block: new_block(20, 1, .None, "Z", .Subpage(page_id(2)))?, inside: [], at })
+    assert_refused(mut w, .Subpage, .EditBlock { block: block_id(1), edit: .Kind(.Subpage(page_id(3))), at })
+    assert_refused(mut w, .NotFound, .EditBlock { block: block_id(1), edit: .Kind(.Subpage(page_id(9))), at })
+    assert_applies(mut w, .EditBlock { block: block_id(1), edit: .Kind(.PageLink(page_id(9))), at })?
+    let h = History {}
+    h.apply(mut w, [
+        .DeleteBlock { block: block_id(8), at }
+        .MovePage { page: page_id(2), parent: .Root, order: OrderKey.parse("Z")? }
+    ])?
+    assert w.pages.get(page_id(2))?.parent == .Root
+}
+
+test "undo and redo walk the steps, and a new step drops the ones undone" {
+    let w = sample()?
+    let h = History {}
+    let start = w.clone()
+    assert h.undo(mut w)?.is_empty() && h.redo(mut w)?.is_empty()
+    h.apply(mut w, [
+        .EditBlock { block: block_id(1), edit: .Text(plain("Tarefas")), at: time(5) }
+        .EditBlock { block: block_id(1), edit: .Kind(.Heading1), at: time(6) }
+    ])?
+    let first = w.clone()
+    h.apply(mut w, [.DeleteBlock { block: block_id(4), at: time(7) }])?
+    let second = w.clone()
+
+    let undone = h.undo(mut w)?
+    assert undone.len() == 1 && undone[0].inverse == .DeleteBlock { block: block_id(4), at: time(7) }
+    assert w == first
+    assert h.undo(mut w)?.len() == 2
+    assert w == start
+    h.redo(mut w)?
+    assert w == first
+    h.redo(mut w)?
+    assert w == second
+    assert h.redo(mut w)?.is_empty()
+
+    h.undo(mut w)?
+    assert (try h.apply(mut w, [.RestorePage(page_id(1))])).err() == .Some(.Trash)
+    h.redo(mut w)?
+    assert w == second
+    h.undo(mut w)?
+    h.apply(mut w, [.EditPage { page: page_id(1), edit: .Title("Estudos"), at: time(8) }])?
+    assert h.redo(mut w)?.is_empty()
+    h.undo(mut w)?
+    assert w == first
+}
+
+test "a step with an invalid operation changes nothing" {
+    let w = sample()?
+    let h = History {}
+    let before = w.clone()
+    let result = try h.apply(mut w, [
+        .EditPage { page: page_id(1), edit: .Title("Estudos"), at: time(5) }
+        .DeleteBlock { block: block_id(1), at: time(6) }
+        .DeleteBlock { block: block_id(1), at: time(7) }
+    ])
+    assert result.err() == .Some(.NotFound)
+    assert w == before
+    assert h.undo(mut w)?.is_empty()
+}
+
+test "continuous typing in a block is one step" {
+    let w = sample()?
+    let h = History {}
+    let start = w.clone()
+    let second = TYPING_PAUSE
+    h.type_text(mut w, block_id(1), plain("o"), time(second))?
+    h.type_text(mut w, block_id(1), plain("oi"), time(second + 900))?
+    let typed = h.type_text(mut w, block_id(1), plain("oi!"), time(second * 2))?
+    assert typed.len() == 1
+    let sentence = w.clone()
+    h.type_text(mut w, block_id(1), plain("oi! tudo"), time(second * 3))?
+    let paused = w.clone()
+    h.type_text(mut w, block_id(2), plain("a"), time(second * 3 + 1))?
+    let other = w.clone()
+    h.apply(mut w, [.EditBlock { block: block_id(2), edit: .Kind(.Quote), at: time(second * 3 + 2) }])?
+    let converted = w.clone()
+    h.type_text(mut w, block_id(2), plain("ab"), time(second * 3 + 3))?
+    let last = w.clone()
+
+    for expected in [converted, other, paused, sentence, start] {
+        h.undo(mut w)?
+        assert w == expected
+    }
+    assert h.undo(mut w)?.is_empty()
+    while !h.redo(mut w)?.is_empty() {}
+    assert w == last
+}
+
+test "typing after an undo starts a step and drops what was undone" {
+    let w = sample()?
+    let h = History {}
+    let start = w.clone()
+    h.type_text(mut w, block_id(1), plain("a"), time(5))?
+    let first = w.clone()
+    h.type_text(mut w, block_id(2), plain("b"), time(6))?
+    h.undo(mut w)?
+    assert w == first
+    h.type_text(mut w, block_id(1), plain("ab"), time(7))?
+    assert h.redo(mut w)?.is_empty()
+    h.undo(mut w)?
+    assert w == first
+    h.undo(mut w)?
+    assert w == start
+}
+
+priv const ORDERS: [str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"]
+
+priv fn random_parent(mut rng: std.rand.Rng) -> Parent {
+    if rng.below(3) == 0 { .Root } else { .Page(page_id(rng.below(7))) }
+}
+
+priv fn random_above(mut rng: std.rand.Rng) -> Option<BlockId> {
+    if rng.below(3) == 0 { .None } else { .Some(block_id(rng.below(16))) }
+}
+
+priv fn random_text(mut rng: std.rand.Rng) -> RichText {
+    let n = rng.below(1000)
+    let text = if rng.below(12) == 0 { "nulo\0" } else { "ação $n" }
+    // An end at byte 2 splits the `ç`.
+    let end = 1 + rng.below(4)
+    let marks: Vec<Mark> = if rng.below(2) == 0 { [] } else { [Mark { start: 0, end, style: .Bold }] }
+    RichText { text: move text, marks: move marks }
+}
+
+priv fn random_kind(mut rng: std.rand.Rng) -> BlockKind {
+    match rng.below(9) {
+        0 => .Heading1
+        1 => .Todo(rng.below(2) == 0)
+        2 => .Code("blood")
+        3 => .Columns
+        4 => .Column(rng.below(4).to_f64())
+        5 => .Subpage(page_id(rng.below(7)))
+        6 => .PageLink(page_id(rng.below(7)))
+        7 => .Toggle
+        _ => .Paragraph
+    }
+}
+
+/// An operation over few ids and order keys, so that it often repeats or misses one.
+priv fn random_operation(mut rng: std.rand.Rng, at: std.time.Timestamp) -> Operation fails { Error } {
+    let page = page_id(rng.below(7))
+    let block = block_id(rng.below(16))
+    let order = ORDERS[rng.below(8)]
+    match rng.below(14) {
+        0 | 1 => .CreatePage(Page { created_at: at, edited_at: at, ..new_page(rng.below(7), random_parent(mut rng), order)? })
+        2 => .RemovePage(page)
+        3 => {
+            let edit: PageEdit = match rng.below(5) {
+                0 => .Title(random_text(mut rng).text)
+                1 => .Icon(if rng.below(2) == 0 { .None } else { .Some(.Emoji(if rng.below(2) == 0 { "🌱" } else { "" })) })
+                2 => .Cover(.None)
+                3 => .Font(.Serif)
+                _ => .Width(.Full)
+            }
+            .EditPage { page, edit: move edit, at }
+        }
+        4 => .MovePage { page, parent: random_parent(mut rng), order: OrderKey.parse(order)? }
+        5 => .DeletePage { page, at }
+        6 => .RestorePage(page)
+        7 | 8 | 9 => {
+            let (root, on) = (rng.below(16), rng.below(7))
+            let kind = random_kind(mut rng)
+            let inside: Vec<Block> = []
+            let above = root
+            for _ in 0..rng.below(4) {
+                let id = rng.below(16)
+                let child = if above == root && kind is .Columns { BlockKind.Column(1.0) } else { random_kind(mut rng) }
+                inside.push(new_block(id, on, .Some(block_id(above)), ORDERS[rng.below(8)], move child)?)
+                if rng.below(2) == 0 { above = id }
+            }
+            .CreateBlock { block: new_block(root, on, random_above(mut rng), order, move kind)?, inside: move inside, at }
+        }
+        10 | 11 => {
+            let edit: BlockEdit = match rng.below(4) {
+                0 => .Text(random_text(mut rng))
+                1 => .Kind(random_kind(mut rng))
+                2 => .Color(.Some(.Blue))
+                _ => .Background(.Some(.Teal))
+            }
+            .EditBlock { block, edit: move edit, at }
+        }
+        12 => .MoveBlock { block, parent: random_above(mut rng), order: OrderKey.parse(order)?, at }
+        _ => .DeleteBlock { block, at }
+    }
+}
+
+priv fn operation_index(operation: Operation) -> u64 {
+    match operation {
+        .CreatePage(_) => 0
+        .RemovePage(_) => 1
+        .EditPage { .. } => 2
+        .MovePage { .. } => 3
+        .DeletePage { .. } => 4
+        .RestorePage(_) => 5
+        .CreateBlock { .. } => 6
+        .EditBlock { .. } => 7
+        .MoveBlock { .. } => 8
+        .DeleteBlock { .. } => 9
+    }
+}
+
+/// Checks the rules in the documentation of `Workspace`.
+priv fn assert_rules(w: Workspace) fails { Error } {
+    let pages = w.pages.values_view()
+    for i in 0..pages.len() {
+        let p = pages[i]
+        p.check()?
+        let (at, steps) = (p.parent, 0u64)
+        while at is .Page(above) {
+            assert w.pages.contains(above) && steps < pages.len()
+            at = if w.pages.get_view(above) is .Some(next) { next.parent } else { .Root }
+            steps += 1
+        }
+        for j in 0..i { assert p.parent != pages[j].parent || p.order != pages[j].order }
+    }
+    let blocks = w.blocks.values_view()
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        b.check()?
+        assert w.pages.contains(b.page)
+        let (at, steps) = (b.parent, 0u64)
+        while at is .Some(above) {
+            assert w.blocks.contains(above) && steps < blocks.len()
+            at = if w.blocks.get_view(above) is .Some(next) { next.parent } else { .None }
+            steps += 1
+        }
+        let in_columns = false
+        if b.parent is .Some(id) && w.blocks.get_view(id) is .Some(above) {
+            assert above.page == b.page
+            in_columns = above.kind is .Columns
+        }
+        assert (b.kind is .Column(_)) == in_columns
+        if b.kind is .Columns {
+            let columns: u64 = 0
+            for c in blocks { if c.parent == .Some(b.id) { columns += 1 } }
+            assert columns > 0
+        }
+        if b.kind is .Subpage(page) {
+            assert w.pages.get_view(page) is .Some(p) && p.parent == .Page(b.page)
+        }
+        for j in 0..i {
+            assert b.page != blocks[j].page || b.parent != blocks[j].parent || b.order != blocks[j].order
+            assert !(b.kind is .Subpage(_)) || b.kind != blocks[j].kind
+        }
+    }
+}
+
+test "random operations undone one by one restore each state, and redone repeat it" (seed: u64) {
+    let rng = std.rand.Rng { state: seed }
+    let w = Workspace {}
+    let h = History {}
+    let states: Vec<Workspace> = [w.clone()]
+    let applied = Vec.filled<u64>(10, 0)
+    let refused = Vec.filled<u64>(10, 0)
+    for i in 0..1500 {
+        let operation = random_operation(mut rng, time(i.to_i64() + 1))?
+        let kind = operation_index(operation)
+        if (try h.apply(mut w, [move operation])).is_ok() {
+            applied[kind] += 1
+            assert_rules(w)?
+            states.push(w.clone())
+        } else {
+            refused[kind] += 1
+            assert w == states[states.len() - 1]
+        }
+    }
+    for kind in 0..10 { assert applied[kind] > 0 && refused[kind] > 0 }
+
+    let last = states.len() - 1
+    for i in 0..last {
+        assert h.undo(mut w)?.len() == 1
+        assert w == states[last - 1 - i]
+    }
+    assert h.undo(mut w)?.is_empty()
+    for i in 0..last {
+        assert h.redo(mut w)?.len() == 1
+        assert w == states[i + 1]
+    }
+    assert h.redo(mut w)?.is_empty()
+}
