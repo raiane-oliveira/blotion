@@ -1,0 +1,88 @@
+namespace core
+
+priv const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+priv const BASE: u64 = 62
+priv const HEAD_LEN: u64 = 4
+priv const HEAD_END: u64 = 14_776_336
+
+/// The position of an item among its siblings: the digits of a fraction between 0 and 1 in base 62.
+/// The digits are in ASCII order and the last one is never `0`, so comparing the bytes, as SQLite
+/// does with `TEXT`, compares the fractions.
+@derive(Eq, Ord, Hash, Show)
+pub struct OrderKey { priv digits: str }
+
+pub fn OrderKey.parse(text: str) -> OrderKey fails { Error } {
+    if text.is_empty() || text.ends_with("0") { fail .OrderKey }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') { fail .OrderKey }
+    }
+    OrderKey { digits: text.clone() }
+}
+
+pub fn OrderKey.to_str(k: OrderKey) -> str { k.digits.clone() }
+
+/// A key above `low` and below `high`; `.None` leaves that side open. At an open side the key moves
+/// by one unit of the first `HEAD_LEN` digits, so appending or prepending millions of items keeps
+/// keys short. Between two keys it takes the middle, which costs a digit every 5 or 6 insertions
+/// at the same point.
+pub fn OrderKey.between(low: Option<OrderKey>, high: Option<OrderKey>) -> OrderKey fails { Error } {
+    let digits = match (low, high) {
+        (.None, .None) => middle("", .None)
+        (.Some(l), .None) => {
+            let next = head(l.digits) + 1
+            if next < HEAD_END { from_head(next) } else { middle(l.digits, .None) }
+        }
+        (.None, .Some(h)) => {
+            let at = head(h.digits)
+            if at > 1 { from_head(at - 1) } else { middle("", .Some(h.digits.clone())) }
+        }
+        (.Some(l), .Some(h)) => {
+            if l >= h { fail .OrderRange }
+            middle(l.digits, .Some(h.digits.clone()))
+        }
+    }
+    OrderKey { digits }
+}
+
+/// Digit `i`, or 0 past the end, where a fraction has only zeros.
+priv fn digit(digits: str, i: u64) -> u64 {
+    if i >= digits.len() { return 0 }
+    let c = digits.byte(i)
+    let value = if c <= '9' { c - '0' } else if c <= 'Z' { c - 'A' + 10 } else { c - 'a' + 36 }
+    value.to_u64()
+}
+
+priv fn head(digits: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..HEAD_LEN { n = n * BASE + digit(digits, i) }
+    n
+}
+
+priv fn from_head(move n: u64) -> str {
+    let out: str = ""
+    let unit = HEAD_END / BASE
+    while n > 0 {
+        out.push(DIGITS[n / unit..n / unit + 1])
+        n = n % unit * BASE
+    }
+    out
+}
+
+priv fn middle(low: str, move high: Option<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    loop {
+        let a = digit(low, i)
+        let b = if high is .Some(h) { digit(h, i) } else { BASE }
+        if b > a + 1 {
+            let mid = (a + b) / 2
+            out.push(DIGITS[mid..mid + 1])
+            return out
+        }
+        out.push(DIGITS[a..a + 1])
+        // From here on every longer key that starts with these digits is already below `high`.
+        if b > a { high = .None }
+        i += 1
+    }
+}

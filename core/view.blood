@@ -1,0 +1,198 @@
+namespace core
+
+/// How many groups of a filter can be one inside the other.
+pub const MAX_FILTER_DEPTH: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum ViewKind { Table, Board, List, Gallery }
+
+@derive(Copy, Eq, Show)
+pub enum Period { Day, Week, Month, Year }
+
+/// A stretch of days counted from today.
+@derive(Copy, Eq, Show)
+pub enum Window { Past { count: u32, period: Period }, This { period: Period }, Next { count: u32, period: Period } }
+
+@derive(Eq)
+pub enum Condition {
+    Empty
+    NotEmpty
+    Is { value: Value }
+    IsNot { value: Value }
+    Contains { value: Value }
+    NotContains { value: Value }
+    StartsWith { text: str }
+    EndsWith { text: str }
+    Less { value: Value }
+    AtMost { value: Value }
+    Greater { value: Value }
+    AtLeast { value: Value }
+    Within { window: Window }
+}
+
+@derive(Eq)
+pub enum Filter {
+    Rule { property: PropertyId, condition: Condition }
+    All { filters: Vec<Filter> }
+    Any { filters: Vec<Filter> }
+}
+
+@derive(Copy, Eq)
+pub struct Sort { pub property: PropertyId, pub descending: bool = false }
+
+@derive(Copy, Eq)
+pub enum GroupBy {
+    Value
+    /// The first letter of a text.
+    Initial
+    Date { period: Period }
+    /// Numbers in steps of `size`, counted from `start`.
+    Number { start: f64, size: f64 }
+}
+
+@derive(Eq)
+pub enum GroupKey {
+    /// The rows without a value.
+    Empty
+    Choice { choice: ChoiceId }
+    Checkbox { checked: bool }
+    Page { page: PageId }
+    /// A text, an initial or a person.
+    Text { text: str }
+    /// The first day of the period.
+    Date { day: std.time.Date }
+    /// The start of the step.
+    Number { start: f64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GroupOrder { Manual, Ascending, Descending }
+
+@derive(Eq)
+pub struct GroupState { pub key: GroupKey, pub hidden: bool = false, pub collapsed: bool = false }
+
+@derive(Eq)
+pub struct Grouping {
+    pub property: PropertyId
+    pub by: GroupBy = .Value
+    pub order: GroupOrder = .Manual
+    pub hide_empty: bool = false
+    /// In the manual order. A group that isn't here comes after these, shown and open.
+    pub groups: Vec<GroupState> = []
+}
+
+@derive(Copy, Eq)
+pub enum ColorTarget {
+    /// The row in Table and List, the card in Board and Gallery.
+    Row
+    Cell { property: PropertyId }
+}
+
+@derive(Eq)
+pub struct ColorRule { pub filter: Filter, pub target: ColorTarget = .Row, pub color: Color }
+
+@derive(Copy, Eq)
+pub struct ViewProperty {
+    pub property: PropertyId
+    pub visible: bool = true
+    /// In logical pixels; `.None` is the default width.
+    pub width: Option<u32> = .None
+    /// Shown for each group and in the footer of a Table.
+    pub calculation: Option<Calculation> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum CardSize { Small, Medium, Large }
+
+@derive(Copy, Eq)
+pub enum Preview { None, Cover, Content, Files { property: PropertyId } }
+
+@derive(Copy, Eq, Show)
+pub enum ImageFit { Cover, Contain }
+
+@derive(Copy, Eq, Show)
+pub enum OpenIn { Side, Center, Full }
+
+/// Holds the settings of every kind of view, so changing `kind` loses none of them; each kind
+/// ignores the ones it has no use for.
+@derive(Eq)
+pub struct View {
+    pub id: ViewId
+    pub database: DatabaseId
+    /// The block that shows the view.
+    pub block: BlockId
+    /// Among the views of the block.
+    pub order: OrderKey
+    pub name: str = ""
+    pub kind: ViewKind = .Table
+
+    /// `.All([])` lets every row pass.
+    pub filter: Filter = .All([])
+    /// The first one decides and the next ones break ties; without any, rows follow `Page.order`.
+    pub sorts: Vec<Sort> = []
+    pub group: Option<Grouping> = .None
+    pub subgroup: Option<Grouping> = .None
+    /// The first rule that matches a target gives its color.
+    pub colors: Vec<ColorRule> = []
+    /// In the order they are shown. A property that isn't here is hidden.
+    pub properties: Vec<ViewProperty> = []
+    /// The relation to the parent row that nests the rows.
+    pub parent_item: Option<PropertyId> = .None
+    pub wrap: bool = false
+    pub page_icon: bool = true
+    /// How many rows are shown before asking for more; `.None` shows all.
+    pub row_limit: Option<u32> = .None
+    pub open_in: OpenIn = .Side
+
+    /// How many columns stay in place when a Table scrolls sideways.
+    pub frozen: u32 = 0
+    pub vertical_lines: bool = true
+
+    pub card_size: CardSize = .Medium
+    pub preview: Preview = .None
+    pub image_fit: ImageFit = .Cover
+    pub color_columns: bool = false
+}
+
+pub fn View.check(v: View) fails { Error } {
+    check_text(v.name)?
+    v.filter.check()?
+    check_unique([s.property for s in v.sorts])?
+    if v.group is .Some(group) { group.check()? }
+    if v.subgroup is .Some(group) { group.check()? }
+    for rule in v.colors { rule.filter.check()? }
+    check_unique([p.property for p in v.properties])?
+}
+
+pub fn Filter.check(f: Filter) fails { Error } { check_filter(f, 1)? }
+
+priv fn check_filter(f: Filter, depth: u64) fails { Error } {
+    match f {
+        .All(filters) | .Any(filters) => {
+            if depth > MAX_FILTER_DEPTH { fail .FilterDepth }
+            for inner in filters { check_filter(inner, depth + 1)? }
+        }
+        .Rule { condition, .. } => match condition {
+            .Is(value) | .IsNot(value) | .Contains(value) | .NotContains(value)
+                | .Less(value) | .AtMost(value) | .Greater(value) | .AtLeast(value) => value.check()?
+            .StartsWith(text) | .EndsWith(text) => check_text(text)?
+            .Empty | .NotEmpty | .Within(_) => {}
+        }
+    }
+}
+
+pub fn Grouping.check(g: Grouping) fails { Error } {
+    if g.by is .Number { start, size } {
+        check_finite(start)?
+        if !size.is_finite() || size <= 0.0 { fail .Number }
+    }
+    for state in g.groups {
+        match state.key {
+            .Text(text) => check_text(text)?
+            .Date(day) => check_day(day)?
+            .Number(start) => check_finite(start)?
+            .Empty | .Choice(_) | .Checkbox(_) | .Page(_) => {}
+        }
+    }
+    check_unique([state.key.clone() for state in g.groups])?
+}

@@ -150,7 +150,7 @@ evento -> Msg -> Operação -> core aplica -> store grava em transação
 
 | Tabela | Conteúdo |
 |---|---|
-| `page` | título, ícone, capa, fonte, largura, pai, `database_id` quando é linha, datas, exclusão |
+| `page` | título, ícone, capa, fonte, largura, pai, ordem, `database_id` quando é linha, datas, exclusão |
 | `block` | página, bloco pai, ordem, tipo, texto, marcas e atributos |
 | `database` | título, ícone, página hospedeira |
 | `property` | database, nome, tipo, configuração, ordem |
