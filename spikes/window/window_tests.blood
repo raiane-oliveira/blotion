@@ -1,0 +1,15 @@
+namespace window
+
+test "accented text reaches the state and the button clears it" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 480.0, 260.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Focus { id: ui.key("root").child("input") }, draw, on)
+    for ch in EXPECTED.chars() {
+        w.input_with(mut s, .Key { key: .Char { ch } }, draw, on)
+    }
+    assert s.text == EXPECTED
+    w.input_with(mut s, .Activate { id: ui.key("root").child("clear") }, draw, on)
+    assert s.text == ""
+}
