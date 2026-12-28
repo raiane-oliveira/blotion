@@ -1,0 +1,672 @@
+namespace importer
+
+/// The classes that are converted, or only affect how the HTML looks.
+priv const KNOWN_CLASSES: [str; 42] = [
+    "page", "page-body", "page-title", "page-description", "page-cover-image", "page-header-icon", "page-header-icon-with-cover"
+    "sans", "serif", "mono", "icon", "notion-static-icon", "text-icon", "bookmark", "source", "bookmark-info", "bookmark-text"
+    "bookmark-title", "bookmark-description", "bookmark-href", "bookmark-icon", "callout", "code", "collection-content"
+    "collection-title", "collection-content-wrapper", "column", "column-list", "image", "indented", "link-to-page"
+    "bulleted-list", "numbered-list", "numbered-list-digits-2", "numbered-list-digits-3plus", "toggle", "to-do-list"
+    "to-do-children-checked", "to-do-children-unchecked", "checkbox", "checkbox-on", "checkbox-off"
+]
+
+/// Elements that are part of a text. The others start a block.
+priv const INLINE: [str; 26] = [
+    "", "a", "abbr", "annotation", "b", "br", "cite", "code", "del", "em", "font", "i", "img", "label", "mark", "s", "script"
+    "small", "span", "strike", "strong", "style", "sub", "sup", "time", "u"
+]
+
+/// Elements that only separate stretches of text when they are inside one.
+priv const LAYOUT: [str; 12] = ["div", "p", "table", "thead", "tbody", "tr", "td", "th", "colgroup", "col", "figcaption", "summary"]
+
+priv struct Source { file: str, page: core.PageId, nodes: Vec<Node>, article: u64 }
+
+/// The element that puts a page inside another one or inside a database.
+@derive(Copy)
+priv struct Claim { parent: core.Parent, source: u64, node: u64 }
+
+priv struct State {
+    at: std.time.Timestamp
+    images: Map<str, Vec<u8>>
+    /// The images that became assets, by path.
+    used: Map<str, core.AssetHash> = Map.new()
+    others: Vec<str>
+    /// The databases that have a CSV, with the name that the file has.
+    csvs: Vec<(core.DatabaseId, str)> = []
+    /// The pages that have a file, by its path.
+    files: Map<str, core.PageId> = Map.new()
+    with_file: Set<core.PageId> = Set.new()
+    /// The pages in the result.
+    titles: Map<core.PageId, str> = Map.new()
+    claims: Map<core.PageId, Claim> = Map.new()
+    /// The page that each database is in.
+    hosts: Map<core.DatabaseId, core.PageId> = Map.new()
+
+    block_ids: Set<core.BlockId> = Set.new()
+    /// How many ids were derived from each id.
+    derived: Map<std.Uuid, u64> = Map.new()
+    page_orders: Map<core.Parent, core.OrderKey> = Map.new()
+    block_orders: Map<(core.PageId, Option<core.BlockId>), core.OrderKey> = Map.new()
+    /// The number of the last block under each parent, if it's in a numbered list.
+    numbers: Map<(core.PageId, Option<core.BlockId>), u64> = Map.new()
+    databases: Map<core.DatabaseId, FoundDatabase> = Map.new()
+
+    records: Vec<core.Record> = []
+    assets: Vec<Asset> = []
+    issues: Vec<Issue>
+}
+
+/// Converts an export. `at` becomes the date of the pages. Whatever is wrong with the export is in
+/// `issues`; a `core.Error` would be a defect of this package.
+pub fn convert(move export: Export, at: std.time.Timestamp) -> Import fails { core.Error } {
+    let Export { pages, images, others, issues } = move export
+    pages.sort_by { a, b => a.path.cmp(b.path) }
+    let s = State { at, images: move images, others: move others, issues: move issues }
+    for path in s.others {
+        if extension(path) == "csv" && id_in_name(path) is .Some(id) {
+            let name = file_name(path)
+            let database = core.DatabaseId { uuid: id }
+            // A database can have two files, one with only what its view shows.
+            if !s.csvs.any({ c => c.0 == database }) { s.csvs.push((database, name_key(name[..std.text.rfind(name, " ") ?? 0]))) }
+        }
+    }
+
+    let sources: Vec<Source> = []
+    for file in pages {
+        if read_source(mut s, file) is .Some(source) { sources.push(move source) }
+    }
+    for i in 0..sources.len() { claim_pages(mut s, sources[i], i) }
+    for i in 0..sources.len() { convert_page(mut s, sources[i], i)? }
+
+    for id in s.databases.keys_view() {
+        let .Some(found) = s.databases.get_view(id) else { continue }
+        s.records.push(.Database(core.Database {
+            id, page: found.page, title: found.title.clone(), icon: found.icon.clone()
+        }))
+        s.records.push(.Property(core.Property {
+            id: core.PropertyId { uuid: derived_id(id.uuid, "title") }, database: id
+            order: core.OrderKey.between(.None, .None)?, name: found.name.clone() ?? "Name", kind: .Title
+        }))
+    }
+    // The database of a row isn't in the result if it was inside something that only left its text.
+    for record in mut s.records {
+        if record is .Page(page) && page.parent is .Database(database) && !s.databases.contains(database) {
+            record = .Page(core.Page { parent: .Root, order: next_order(mut s.page_orders, core.Parent.Root)?, ..page.clone() })
+        }
+    }
+
+    let unused: Vec<str> = [path.clone() for path in s.images.keys_view() if !s.used.contains(path)]
+    for path in s.others { unused.push(path.clone()) }
+    unused.sort()
+    for path in unused { s.issues.push(Issue { place: Place { file: path.clone() }, problem: .UnusedFile }) }
+    let State { records, assets, issues: found, .. } = move s
+    Import { records: move records, assets: move assets, issues: move found }
+}
+
+priv fn read_source(mut s: State, file: HtmlFile) -> Option<Source> {
+    let doc = parse_html(file.html) catch {
+        TooDeep { .. } => {
+            s.issues.push(Issue { place: Place { file: file.path.clone() }, problem: .TooDeep })
+            return .None
+        }
+    }
+    for (line, element) in doc.malformed {
+        s.issues.push(Issue { place: Place { file: file.path.clone(), line }, problem: .Malformed(element.clone()) })
+    }
+    let Document { nodes, .. } = move doc
+    let .Some(article) = nodes.find_index({ n => n.tag == "article" }) else {
+        s.issues.push(Issue { place: Place { file: file.path.clone() }, problem: .NotPage })
+        return .None
+    }
+    let written = parse_uuid(attribute(nodes[article], "id") ?? "")
+    let id = if written is .Some(id) { id } else { id_in_name(file.path) ?? derived_id(std.Uuid.nil(), file.path) }
+    let page = core.PageId { uuid: id }
+    if s.titles.contains(page) {
+        s.issues.push(Issue { place: Place { file: file.path.clone() }, problem: .DuplicatePage(page) })
+        return .None
+    }
+    let title = if find_inside(nodes, article, ".page-title") is .Some(node) { plain_text(nodes, node) } else { "" }
+    s.files.insert(file.path.clone(), page)
+    s.with_file.insert(page)
+    s.titles.insert(page, move title)
+    .Some(Source { file: file.path.clone(), page, nodes: move nodes, article })
+}
+
+/// Finds the parent of each page: the page with its link, which has the same id as a block, or the
+/// database with its row. The first one found is kept, and none that would close a cycle.
+priv fn claim_pages(mut s: State, source: Source, index: u64) {
+    for i in source.article..source.nodes.len() {
+        let node = source.nodes[i]
+        if has_class(node, "link-to-page") {
+            let .Some(a) = find_inside(source.nodes, i, "a") else { continue }
+            let .Some(id) = linked_id(source.nodes[a], source.file, s.files) else { continue }
+            if parse_uuid(attribute(node, "id") ?? "") != .Some(id) { continue }
+            let page = core.PageId { uuid: id }
+            let database = core.DatabaseId { uuid: id }
+            if !s.titles.contains(page) && s.csvs.any({ c => c.0 == database }) {
+                if !s.hosts.contains(database) { s.hosts.insert(database, source.page) }
+                continue
+            }
+            if s.claims.contains(page) || is_above(s, page, source.page) { continue }
+            s.claims.insert(page, Claim { parent: .Page(source.page), source: index, node: i })
+            if !s.titles.contains(page) { s.titles.insert(page, plain_text(source.nodes, a)) }
+        } else if is_database(source, i) {
+            let database = database_id(s, source, i)
+            if !s.hosts.contains(database) { s.hosts.insert(database, source.page) }
+            let host = s.hosts.get_cloned(database) ?? source.page
+            for row in table_rows(source.nodes, i) {
+                let .Some(id) = parse_uuid(attribute(source.nodes[row], "id") ?? "") else { continue }
+                let page = core.PageId { uuid: id }
+                if !s.titles.contains(page) || s.claims.contains(page) || is_above(s, page, host) { continue }
+                s.claims.insert(page, Claim { parent: .Database(database), source: index, node: row })
+            }
+        }
+    }
+}
+
+/// Whether `page` is `other` or one of the pages it's inside.
+priv fn is_above(s: State, page: core.PageId, other: core.PageId) -> bool {
+    let at = Option.Some(other)
+    while at is .Some(id) {
+        if id == page { return true }
+        let .Some(claim) = s.claims.get_view(id) else { return false }
+        at = match claim.parent {
+            .Root => .None
+            .Page(above) => .Some(above)
+            .Database(database) => s.hosts.get_cloned(database)
+        }
+    }
+    false
+}
+
+priv fn convert_page(mut s: State, source: Source, index: u64) fails { core.Error } {
+    let nodes = source.nodes
+    let article = nodes[source.article]
+    let parent: core.Parent = if s.claims.get_view(source.page) is .Some(claim) { claim.parent } else { .Root }
+    let page = core.Page {
+        id: source.page, parent, order: next_order(mut s.page_orders, parent)?
+        title: s.titles.get_cloned(source.page) ?? "", created_at: s.at, edited_at: s.at
+    }
+    if has_class(article, "mono") { page.font = .Mono } else if has_class(article, "serif") { page.font = .Serif }
+    check_classes(mut s, source, source.article, .None)
+
+    let header: Option<u64> = .None
+    let body: Vec<u64> = []
+    for child in article.children {
+        if nodes[child].tag == "header" { header = .Some(child) } else { body.push(child) }
+    }
+    let after_header: Vec<u64> = []
+    if header is .Some(h) {
+        for child in nodes[h].children {
+            let node = nodes[child]
+            if has_class(node, "page-cover-image") {
+                page.cover = find_asset(mut s, source, child, .None)?
+                if attribute(node, "style").is_some() { report(mut s, source, child, .None, .Dropped("img.page-cover-image[style]")) }
+            } else if has_class(node, "page-header-icon") {
+                page.icon = find_icon(mut s, source, child, .None)?
+            } else if has_class(node, "page-title") {
+                let runs: Vec<Run> = []
+                for inner in node.children { collect(mut s, source, inner, .None, Look {}, mut runs) }
+                if runs.any({ r => r.look != Look {} }) { report(mut s, source, child, .None, .Simplified("h1.page-title")) }
+            } else if has_class(node, "properties") {
+                report(mut s, source, child, .None, .Dropped("table.properties"))
+            } else { after_header.push(child) }
+        }
+    }
+    s.records.push(.Page(move page))
+    for child in after_header {
+        if !is_blank(nodes, child) { add_simplified(mut s, source, child, .None)? }
+    }
+    convert_nodes(mut s, source, index, body, .None)?
+
+    for i in 0..nodes.len() {
+        let inside = i >= source.article && (i == source.article || is_inside(nodes, i, source.article))
+        if !inside && nodes[i].tag.is_empty() && !nodes[i].text.trim().is_empty() && find_above(nodes, i, "head").is_none() {
+            let above = nodes[i].parent
+            if nodes[above].tag != "script" && nodes[above].tag != "style" { report(mut s, source, i, .None, .Dropped(label(nodes[above]))) }
+        }
+    }
+}
+
+priv fn is_inside(nodes: Vec<Node>, move node: u64, above: u64) -> bool {
+    while node > above { node = nodes[node].parent }
+    node == above
+}
+
+priv fn find_above(nodes: Vec<Node>, move node: u64, tag: str) -> Option<u64> {
+    while node > 0 {
+        node = nodes[node].parent
+        if nodes[node].tag == tag { return .Some(node) }
+    }
+    .None
+}
+
+/// Adds the blocks of `children` under `parent`. Text outside any block becomes a paragraph.
+priv fn convert_nodes(mut s: State, source: Source, index: u64, children: [u64], parent: Option<core.BlockId>) fails { core.Error } {
+    let i: u64 = 0
+    while i < children.len() {
+        let end = inline_end(source.nodes, children, i)
+        if end == i {
+            convert_element(mut s, source, index, children[i], parent)?
+            i += 1
+            continue
+        }
+        let blank = true
+        for node in children[i..end] { if !is_blank(source.nodes, node) { blank = false } }
+        if !blank {
+            let block = start_block(mut s, source, children[i], "", parent, .Paragraph)?
+            block.text = collect_text(mut s, source, children[i..end], block.id)
+            add_block(mut s, move block)
+        }
+        i = end
+    }
+}
+
+/// Where the text that starts at `children[from]` ends.
+priv fn inline_end(nodes: Vec<Node>, children: [u64], from: u64) -> u64 {
+    let end = from
+    while end < children.len() && is_one_of(INLINE, nodes[children[end]].tag) { end += 1 }
+    end
+}
+
+/// Adds `block` with the text at the start of `children`, and the rest as its children.
+priv fn add_with_content(mut s: State, source: Source, index: u64, children: [u64], move block: core.Block) fails { core.Error } {
+    let id = block.id
+    let end = inline_end(source.nodes, children, 0)
+    block.text = collect_text(mut s, source, children[..end], id)
+    add_block(mut s, move block)
+    convert_nodes(mut s, source, index, children[end..], .Some(id))?
+}
+
+priv fn convert_element(mut s: State, source: Source, index: u64, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let node = nodes[at]
+    let id = attribute(node, "id") ?? ""
+    if is_database(source, at) {
+        convert_database(mut s, source, at, parent)?
+    } else if has_class(node, "column-list") {
+        convert_columns(mut s, source, index, at, parent)?
+    } else if has_class(node, "callout") {
+        convert_callout(mut s, source, index, at, parent)?
+    } else if has_class(node, "link-to-page") {
+        convert_page_link(mut s, source, index, at, parent)?
+    } else if has_class(node, "image") {
+        convert_image(mut s, source, at, parent)?
+    } else if node.tag == "figure" && find_inside(nodes, at, ".bookmark") is .Some(a) {
+        convert_bookmark(mut s, source, at, a, parent)?
+    } else {
+        match node.tag {
+            "p" | "h1" | "h2" | "h3" | "blockquote" => {
+                check_classes(mut s, source, at, .None)
+                let kind: core.BlockKind = match node.tag {
+                    "h1" => .Heading1
+                    "h2" => .Heading2
+                    "h3" => .Heading3
+                    "blockquote" => .Quote
+                    _ => .Paragraph
+                }
+                let block = start_block(mut s, source, at, id, parent, move kind)?
+                add_with_content(mut s, source, index, node.children, move block)?
+            }
+            "hr" => {
+                let block = start_block(mut s, source, at, id, parent, .Divider)?
+                add_block(mut s, move block)
+            }
+            "ul" | "ol" => convert_list(mut s, source, index, at, parent)?
+            "details" => convert_toggle(mut s, source, index, at, at, id, parent)?
+            "pre" => convert_code(mut s, source, at, parent)?
+            "div" | "section" | "main" => {
+                if has_class(node, "column") {
+                    report(mut s, source, at, parent, .Simplified("div.column"))
+                } else if !id.is_empty() {
+                    report(mut s, source, at, parent, .Simplified(label(node)))
+                } else { check_classes(mut s, source, at, parent) }
+                convert_nodes(mut s, source, index, node.children, parent)?
+            }
+            "link" | "meta" => {}
+            _ => add_simplified(mut s, source, at, parent)?
+        }
+    }
+}
+
+priv fn convert_list(mut s: State, source: Source, index: u64, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let list = nodes[at]
+    check_classes(mut s, source, at, parent)
+    let is_first = true
+    for item in list.children {
+        let node = nodes[item]
+        if node.tag != "li" {
+            if !is_blank(nodes, item) || !node.tag.is_empty() { convert_nodes(mut s, source, index, [item], parent)? }
+            continue
+        }
+        // Notion makes one list for each item, and gives the id to the list.
+        let id = attribute(node, "id") ?? (if is_first { attribute(list, "id") ?? "" } else { "" })
+        if has_class(list, "toggle") {
+            let details = [c for c in node.children if nodes[c].tag == "details"]
+            if details.len() == 1 && node.children.all({ c => c == details[0] || is_blank(nodes, c) }) {
+                convert_toggle(mut s, source, index, details[0], at, id, parent)?
+                is_first = false
+                continue
+            }
+        }
+        let kind: core.BlockKind = if has_class(list, "to-do-list") {
+            let checked = false
+            for c in node.children {
+                if nodes[c].tag == "input" && attribute(nodes[c], "checked").is_some() { checked = true }
+                if has_class(nodes[c], "to-do-children-checked") || has_class(nodes[c], "checkbox-on") { checked = true }
+            }
+            .Todo(checked)
+        } else if has_class(list, "toggle") { .Toggle } else if list.tag == "ol" { .Numbered } else { .Bulleted }
+        let block = start_block(mut s, source, item, id, parent, move kind)?
+        read_colors(list, "block-color-", mut block.color, mut block.background)
+        if is_first && list.tag == "ol" && attribute(list, "start") is .Some(start) {
+            let number = (s.numbers.get_cloned((source.page, parent)) ?? 0) + 1
+            if start != "$number" { report(mut s, source, at, .Some(block.id), .Dropped("ol[start]")) }
+        }
+        let content: Vec<u64> = [c for c in node.children if nodes[c].tag != "input" && !has_class(nodes[c], "checkbox")]
+        add_with_content(mut s, source, index, content, move block)?
+        is_first = false
+    }
+}
+
+/// `styled` is the element with the color, which is around `details` in a toggle.
+priv fn convert_toggle(mut s: State, source: Source, index: u64, details: u64, styled: u64, id: str, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let summary: Option<u64> = .None
+    let content: Vec<u64> = []
+    for child in nodes[details].children {
+        if summary.is_none() && nodes[child].tag == "summary" { summary = .Some(child) } else { content.push(child) }
+    }
+    let kind: core.BlockKind = .Toggle
+    if summary is .Some(node) {
+        // A heading that opens and closes is only told apart by the size of its text.
+        let style = (attribute(nodes[node], "style") ?? "").replace(" ", "")
+        if style.contains("font-size:1.875em") { kind = .Heading1 }
+        if style.contains("font-size:1.5em") { kind = .Heading2 }
+        if style.contains("font-size:1.25em") { kind = .Heading3 }
+    }
+    let is_heading = !(kind is .Toggle)
+    let block = start_block(mut s, source, styled, id, parent, move kind)?
+    let block_id = block.id
+    if is_heading { report(mut s, source, details, .Some(block_id), .Simplified("details")) }
+    if summary is .Some(node) { block.text = collect_text(mut s, source, nodes[node].children, block_id) }
+    add_block(mut s, move block)
+    convert_nodes(mut s, source, index, content, .Some(block_id))?
+}
+
+priv fn convert_callout(mut s: State, source: Source, index: u64, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let node = nodes[at]
+    check_classes(mut s, source, at, parent)
+    let block = start_block(mut s, source, at, attribute(node, "id") ?? "", parent, .Callout(.None))?
+    let content: Vec<u64> = []
+    let seen_icon = false
+    for child in node.children {
+        let holds_icon = has_class(nodes[child], "icon") || nodes[child].children.any({ c => has_class(nodes[c], "icon") })
+        if !seen_icon && holds_icon && content.is_empty() {
+            seen_icon = true
+            block.kind = .Callout(find_icon(mut s, source, child, .Some(block.id))?)
+        } else if nodes[child].tag == "div" && attribute(nodes[child], "id").is_none() {
+            for inner in nodes[child].children { content.push(inner) }
+        } else if !is_blank(nodes, child) { content.push(child) }
+    }
+    add_with_content(mut s, source, index, content, move block)?
+}
+
+priv fn convert_columns(mut s: State, source: Source, index: u64, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let node = nodes[at]
+    let columns: Vec<u64> = [c for c in node.children if has_class(nodes[c], "column")]
+    let others: Vec<u64> = [c for c in node.children if !has_class(nodes[c], "column")]
+    if columns.is_empty() {
+        report(mut s, source, at, parent, .Dropped("div.column-list"))
+    } else {
+        check_classes(mut s, source, at, parent)
+        let block = start_block(mut s, source, at, attribute(node, "id") ?? "", parent, .Columns)?
+        let id = block.id
+        add_block(mut s, move block)
+        for c in columns {
+            check_classes(mut s, source, c, .Some(id))
+            let ratio = column_ratio(nodes[c])
+            if ratio.is_none() { report(mut s, source, c, .Some(id), .Dropped("div.column[style]")) }
+            let column = start_block(mut s, source, c, attribute(nodes[c], "id") ?? "", .Some(id), .Column(ratio ?? 1.0 / columns.len().to_f64()))?
+            let column_id = column.id
+            add_block(mut s, move column)
+            convert_nodes(mut s, source, index, nodes[c].children, .Some(column_id))?
+        }
+    }
+    convert_nodes(mut s, source, index, others, parent)?
+}
+
+/// The share of the width, from 0 to 1.
+priv fn column_ratio(column: Node) -> Option<f64> {
+    let ratio = std.num.parse_f64(attribute(column, "data-notion-column-ratio") ?? "") catch { std.Malformed { .. } => 0.0 }
+    if ratio.is_finite() && ratio > 0.0 { return .Some(ratio) }
+    for rule in (attribute(column, "style") ?? "").split(";") {
+        let value = std.text.strip_prefix(rule.trim(), "width:") catch { NotFound { .. } => continue }
+        let percent = std.num.parse_f64(std.text.strip_suffix(value.trim(), "%") ?? "") catch { std.Malformed { .. } => continue }
+        if percent.is_finite() && percent > 0.0 { return .Some(percent / 100.0) }
+    }
+    .None
+}
+
+priv fn convert_code(mut s: State, source: Source, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let code = find_inside(nodes, at, "code") ?? at
+    check_classes(mut s, source, at, parent)
+    let class = attribute(nodes[code], "class") ?? ""
+    // The name can have spaces.
+    let language = if (try class.find("language-")).ok() is .Some(start) { class[start + 9..].clone() } else { "" }
+    let block = start_block(mut s, source, at, attribute(nodes[at], "id") ?? "", parent, .Code(move language))?
+    block.text = core.RichText { text: plain_text(nodes, code) }
+    add_block(mut s, move block)
+}
+
+priv fn convert_image(mut s: State, source: Source, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    check_classes(mut s, source, at, parent)
+    let block = start_block(mut s, source, at, attribute(nodes[at], "id") ?? "", parent, .Paragraph)?
+    let id = block.id
+    if find_inside(nodes, at, "figcaption") is .Some(caption) { block.text = collect_text(mut s, source, nodes[caption].children, id) }
+    let .Some(image) = find_inside(nodes, at, "img") else {
+        report(mut s, source, at, .Some(id), .Dropped("figure.image"))
+        add_block(mut s, move block)
+        return
+    }
+    if (attribute(nodes[image], "style") ?? "").contains("width") { report(mut s, source, image, .Some(id), .Dropped("img[style]")) }
+    if find_asset(mut s, source, image, .Some(id))? is .Some(asset) {
+        block.kind = .Image(asset.clone())
+    } else {
+        // The address stays in the page, so that the image can still be found.
+        let url = attribute(nodes[image], "src") ?? ""
+        let is_link = is_web(url)
+        if (is_link || scheme(url).is_none()) && !url.trim().is_empty() {
+            let start = block.text.text.len()
+            if start > 0 {
+                block.text.text.push("\n")
+                start += 1
+            }
+            block.text.text.push(url)
+            if is_link { block.text.marks.push(core.Mark { start, end: block.text.text.len(), style: .Link(url.clone()) }) }
+        }
+    }
+    add_block(mut s, move block)
+}
+
+priv fn convert_bookmark(mut s: State, source: Source, at: u64, a: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let url = attribute(nodes[a], "href") ?? ""
+    if !is_web(url) {
+        report(mut s, source, a, parent, .Link(move url))
+        add_simplified(mut s, source, at, parent)?
+        return
+    }
+    check_classes(mut s, source, at, parent)
+    let title = if find_inside(nodes, a, ".bookmark-title") is .Some(n) { plain_text(nodes, n) } else { "" }
+    let description = if find_inside(nodes, a, ".bookmark-description") is .Some(n) { plain_text(nodes, n) } else { "" }
+    let block = start_block(mut s, source, at, attribute(nodes[at], "id") ?? "", parent, .Divider)?
+    let id = block.id
+    let favicon: Option<core.AssetHash> = if find_inside(nodes, a, ".bookmark-icon") is .Some(icon) { find_asset(mut s, source, icon, .Some(id))? } else { .None }
+    if find_inside(nodes, at, ".bookmark-image") is .Some(image) { report(mut s, source, image, .Some(id), .Dropped("img.bookmark-image")) }
+    if find_inside(nodes, at, "figcaption") is .Some(caption) { block.text = collect_text(mut s, source, nodes[caption].children, id) }
+    block.kind = .Bookmark { url: move url, title: move title, description: move description, favicon: move favicon }
+    add_block(mut s, move block)
+}
+
+priv fn convert_page_link(mut s: State, source: Source, index: u64, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let nodes = source.nodes
+    let found = find_inside(nodes, at, "a")
+    let target: Option<std.Uuid> = if found is .Some(a) { linked_id(nodes[a], source.file, s.files) } else { .None }
+    let (.Some(a), .Some(uuid)) = (found, target) else {
+        add_simplified(mut s, source, at, parent)?
+        return
+    }
+    check_classes(mut s, source, at, parent)
+    let page = core.PageId { uuid }
+    let database = core.DatabaseId { uuid }
+    let block = start_block(mut s, source, at, attribute(nodes[at], "id") ?? "", parent, .PageLink(page))?
+    let id = block.id
+    if !s.titles.contains(page) && s.csvs.any({ c => c.0 == database }) {
+        block.kind = .Database { database, full_page: true }
+        add_database(mut s, source, at, database, plain_text(nodes, a), .None)?
+    } else if s.claims.get_view(page) is .Some(claim) && claim.source == index && claim.node == at {
+        block.kind = .Subpage(page)
+        if !s.with_file.contains(page) {
+            report(mut s, source, at, .Some(id), .MissingPage(page))
+            let above: core.Parent = .Page(source.page)
+            let icon = find_icon(mut s, source, a, .Some(id))?
+            s.records.push(.Page(core.Page {
+                id: page, parent: above, order: next_order(mut s.page_orders, above)?, title: plain_text(nodes, a), icon: move icon
+                created_at: s.at, edited_at: s.at
+            }))
+        }
+    } else if !s.titles.contains(page) {
+        report(mut s, source, at, .Some(id), .MissingPage(page))
+        block.text = core.RichText { text: plain_text(nodes, a) }
+    }
+    add_block(mut s, move block)
+}
+
+/// Keeps the text of an element that has no equivalent.
+priv fn add_simplified(mut s: State, source: Source, at: u64, parent: Option<core.BlockId>) fails { core.Error } {
+    let node = source.nodes[at]
+    let block = start_block(mut s, source, at, attribute(node, "id") ?? "", parent, .Paragraph)?
+    block.text = collect_text(mut s, source, node.children, block.id)
+    if block.text.text.trim().is_empty() {
+        report(mut s, source, at, parent, .Dropped(label(node)))
+        return
+    }
+    report(mut s, source, at, .Some(block.id), .Simplified(label(node)))
+    add_block(mut s, move block)
+}
+
+/// A block with the id, the color and the place for the element `at`. `written` is its id in the
+/// HTML, empty if there is none.
+priv fn start_block(
+    mut s: State, source: Source, at: u64, written: str, parent: Option<core.BlockId>, move kind: core.BlockKind
+) -> core.Block fails { core.Error } {
+    let id = Option<core.BlockId>.None
+    if parse_uuid(written) is .Some(uuid) {
+        if s.block_ids.insert(core.BlockId { uuid }) { id = .Some(core.BlockId { uuid }) }
+    }
+    let is_duplicate = id.is_none() && parse_uuid(written).is_some()
+    let owner = if parent is .Some(p) { p.uuid } else { source.page.uuid }
+    while id.is_none() {
+        let count = s.derived.get_cloned(owner) ?? 0
+        s.derived.insert(owner, count + 1)
+        let derived = core.BlockId { uuid: derived_id(owner, "block/$count") }
+        if s.block_ids.insert(derived) { id = .Some(derived) }
+    }
+    let block = core.Block {
+        id: id ?? core.BlockId { uuid: owner }, page: source.page, parent
+        order: next_order(mut s.block_orders, (source.page, parent))?, kind: move kind
+    }
+    read_colors(source.nodes[at], "block-color-", mut block.color, mut block.background)
+    if is_duplicate && parse_uuid(written) is .Some(uuid) { report(mut s, source, at, .Some(block.id), .DuplicateId(core.BlockId { uuid })) }
+    block
+}
+
+priv fn add_block(mut s: State, move block: core.Block) {
+    let place = (block.page, block.parent)
+    s.numbers.insert(place, if block.kind is .Numbered { (s.numbers.get_cloned(place) ?? 0) + 1 } else { 0 })
+    s.records.push(.Block(move block))
+}
+
+/// The key after the last one given under `parent`.
+priv fn next_order<K: std.Copy + std.Eq + std.Hash>(mut last: Map<K, core.OrderKey>, parent: K) -> core.OrderKey fails { core.Error } {
+    let next = core.OrderKey.between(last.get_cloned(parent), .None)?
+    last.insert(parent.clone(), next.clone())
+    next
+}
+
+/// The icon at `at` or inside it.
+priv fn find_icon(mut s: State, source: Source, at: u64, block: Option<core.BlockId>) -> Option<core.Icon> fails { core.Error } {
+    let nodes = source.nodes
+    let found: Option<u64> = if has_class(nodes[at], "icon") { .Some(at) } else { find_inside(nodes, at, ".icon") }
+    let .Some(icon) = found else { return .None }
+    let image: Option<u64> = if nodes[icon].tag == "img" { .Some(icon) } else { find_inside(nodes, icon, "img") }
+    if image is .Some(img) {
+        if has_class(nodes[img], "notion-static-icon") || has_class(nodes[icon], "notion-static-icon") {
+            let file = file_name(without_query(attribute(nodes[img], "src") ?? ""))
+            let stem = file[..std.text.rfind(file, ".") ?? file.len()]
+            if (try std.text.rfind(stem, "_")).ok() is .Some(cut) && cut > 0 && color_named(stem[cut + 1..]) is .Some(color) {
+                return .Some(.Native { name: stem[..cut].clone(), color })
+            }
+        }
+        return find_asset(mut s, source, img, block)?.map() { move asset => core.Icon.Image(move asset) }
+    }
+    let emoji: core.Icon = .Emoji((attribute(nodes[icon], "data-emoji") ?? plain_text(nodes, icon)).trim())
+    if (try emoji.check()).is_ok() { return .Some(move emoji) }
+    report(mut s, source, icon, block, .Dropped(label(nodes[icon])))
+    .None
+}
+
+/// The image that an `img` shows, if it's in the export.
+priv fn find_asset(mut s: State, source: Source, at: u64, block: Option<core.BlockId>) -> Option<core.AssetHash> fails { core.Error } {
+    let url = attribute(source.nodes[at], "src") ?? ""
+    let protocol = scheme(url) ?? ""
+    if protocol == "http" || protocol == "https" || url.starts_with("//") {
+        report(mut s, source, at, block, .RemoteFile(move url))
+        return .None
+    }
+    if protocol == "data" || url.trim().is_empty() {
+        report(mut s, source, at, block, .Dropped("img[src]"))
+        return .None
+    }
+    let .Some(path) = local_path(source.file, url) else {
+        report(mut s, source, at, block, .OutsideFile(move url))
+        return .None
+    }
+    if s.used.get_cloned(path) is .Some(hash) { return .Some(move hash) }
+    let .Some(bytes) = s.images.remove(path) else {
+        report(mut s, source, at, block, .MissingFile(move path))
+        return .None
+    }
+    let hash = core.AssetHash.parse(std.enc.hex_str(std.crypto.sha256(bytes)))?
+    if !s.assets.any({ a => a.hash == hash }) {
+        s.assets.push(Asset { hash: hash.clone(), kind: image_kind(path) ?? "", name: file_name(path), bytes: move bytes })
+    }
+    s.used.insert(move path, hash.clone())
+    .Some(move hash)
+}
+
+/// Reports the classes that mean something to Notion and nothing here.
+priv fn check_classes(mut s: State, source: Source, at: u64, block: Option<core.BlockId>) {
+    let node = source.nodes[at]
+    for class in classes(node) {
+        let color = std.text.strip_prefix(class, "block-color-") ?? std.text.strip_prefix(class, "highlight-") ?? ""
+        if is_one_of(KNOWN_CLASSES, class) || is_color(std.text.strip_suffix(color, "_background") ?? color) { continue }
+        report(mut s, source, at, block, .Dropped("${node.tag}.$class"))
+    }
+}
+
+priv fn label(node: Node) -> str {
+    let label = node.tag.clone()
+    for class in classes(node) { label.push(".$class") }
+    label
+}
+
+priv fn report(mut s: State, source: Source, at: u64, block: Option<core.BlockId>, move problem: Problem) {
+    s.issues.push(Issue { place: Place { file: source.file.clone(), line: source.nodes[at].line, block }, problem: move problem })
+}

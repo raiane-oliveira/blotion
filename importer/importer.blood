@@ -1,5 +1,84 @@
 namespace importer
 
-pub fn label() -> str {
-    "${core.app_name()} importer"
+/// An HTML export of Notion. Paths are relative to its folder and use `/`.
+pub struct Export {
+    pub pages: Vec<HtmlFile> = []
+    pub images: Map<str, Vec<u8>> = Map.new()
+    /// The paths of the other files, such as the CSVs.
+    pub others: Vec<str> = []
+    pub issues: Vec<Issue> = []
+}
+
+pub struct HtmlFile { pub path: str, pub html: str }
+
+/// What an export becomes. The same export and time always give the same result.
+///
+/// Pages, blocks and databases keep the ids they have in Notion. A block without one gets the
+/// SHA-256 of the id of what it is inside and its position among the siblings that lack one too,
+/// cut to a UUID of version 8, so changes elsewhere in the page don't affect it.
+@derive(Eq)
+pub struct Import {
+    /// For `SetRecords`. Dates of pages aren't in the export: they have the time of the import.
+    pub records: Vec<core.Record>
+    /// The files named by the records, to be stored before them.
+    pub assets: Vec<Asset>
+    pub issues: Vec<Issue>
+}
+
+/// `hash` is the SHA-256 of `bytes`, and `kind` the media type.
+@derive(Eq)
+pub struct Asset { pub hash: core.AssetHash, pub kind: str, pub name: str, pub bytes: Vec<u8> }
+
+/// Something that isn't in the result as it was in the export.
+@derive(Eq, Show)
+pub struct Issue { pub place: Place, pub problem: Problem }
+
+@derive(Eq, Show)
+pub struct Place {
+    pub file: str
+    /// Counted from 1; 0 for the whole file.
+    pub line: u64 = 0
+    pub block: Option<core.BlockId> = .None
+}
+
+/// An `element` is a tag with its classes, such as `div.callout`.
+@derive(Eq, Show)
+pub enum Problem {
+    /// A file or folder that can't be read, is too large or has a name that isn't UTF-8.
+    Unreadable
+    /// Links aren't followed, since they can lead out of the export.
+    SymbolicLink
+    /// Bytes that aren't UTF-8 were replaced.
+    Encoding
+    /// Elements inside one another beyond any real page. The file was left out.
+    TooDeep
+    /// An HTML file without a page.
+    NotPage
+    /// A second file for the same page, left out.
+    DuplicatePage { page: core.PageId }
+    /// Nothing in the result comes from this file.
+    UnusedFile
+    /// A tag that isn't closed, or closes nothing.
+    Malformed { element: str }
+    /// The text was kept, without what the element means.
+    Simplified { element: str }
+    /// The element, or the setting it carries, was left out.
+    Dropped { element: str }
+    /// The id was already taken by another block, so this one got a new id.
+    DuplicateId { id: core.BlockId }
+    /// A page that is only mentioned in the export. If it's a subpage, it was created empty.
+    MissingPage { page: core.PageId }
+    MissingFile { path: str }
+    /// A path that leads out of the export, which wasn't read.
+    OutsideFile { path: str }
+    /// A file on the web, which wasn't downloaded.
+    RemoteFile { url: str }
+    /// An address that can't be opened, or a position inside a page. The text was kept.
+    Link { url: str }
+    /// A link shows the current title of its page instead of this text.
+    LinkText { text: str }
+    /// The rows of a database aren't imported from the HTML.
+    Rows { database: core.DatabaseId, count: u64 }
+    /// No CSV tells which database this is, so it got the id of its block.
+    UnknownDatabase { database: core.DatabaseId }
 }

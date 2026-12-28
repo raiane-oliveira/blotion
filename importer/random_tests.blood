@@ -1,0 +1,43 @@
+namespace importer
+
+priv const PIECES: [str; 58] = [
+    "<p>", "</p>", "<div>", "</div>", "<ul class=\"toggle\">", "<ul class=\"to-do-list\">", "<ol start=\"2\">", "</ol>", "</ul>", "<li>", "</li>"
+    "<details>", "</details>", "<summary style=\"font-size:1.25em\">", "</summary>", "<h1>", "</h1>", "<blockquote>", "</blockquote>"
+    "<div class=\"column-list\">", "<div class=\"column\" style=\"width:0%\">", "<figure class=\"callout\">", "</figure>", "<figure class=\"image\">"
+    "<img src=\"a.png\"/>", "<img src=\"../a.png\">", "<img class=\"icon\" src=\"x\">", "<span class=\"icon\" data-emoji=\"ab\"></span>"
+    "<span class=\"icon\">🌱</span>", "<hr>", "<pre>", "</pre>", "<code class=\"language-\">", "</code>", "<b>", "</b>", "<mark class=\"highlight-red\">"
+    "<mark class=\"highlight-red_background\">", "</mark>", "<a href=\"\">", "<a href=\"https://example.com\">", "</a>", "<a class=\"bookmark\" href=\"http:\">"
+    "<nav>", "</nav>", "<table class=\"collection-content\">", "<tbody>", "</table>", "<div class=\"collection-content\">", "<h4 class=\"collection-title\">"
+    "ação", "&#0;", "&", "\n", "<", "<!--", "-->", "\""
+]
+
+/// Tags that name one of a few pages, so that links, rows and blocks meet.
+priv fn random_piece(mut rng: std.rand.Rng) -> str {
+    let id = "00000000-0000-4000-8000-00000000000${rng.below(5)}"
+    match rng.below(10) {
+        0 => "<p id=\"$id\">"
+        1 => "<figure class=\"link-to-page\" id=\"$id\"><a data-notion-page-id=\"$id\" href=\"x\">x</a></figure>"
+        2 => "<div id=\"$id\" class=\"collection-content\"><table><tbody><tr id=\"00000000-0000-4000-8000-00000000000${rng.below(5)}\"><td>x</td></tr></tbody></table></div>"
+        3 => "<a href=\"b/$id.html\">"
+        _ => PIECES[rng.below(PIECES.len())].clone()
+    }
+}
+
+test "any HTML gives something that core accepts" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..150 {
+        let files: Vec<(str, str)> = []
+        for page in 0..3u64 {
+            let html = "<article id=\"00000000-0000-4000-8000-00000000000$page\">"
+            for _ in 0..rng.below(40) { html.push(random_piece(mut rng)) }
+            if rng.below(2) == 0 {
+                // Cut anywhere, even inside a tag.
+                html = html[..html.floor_char_boundary(rng.below(html.len() + 1))].clone()
+            }
+            files.push(("$page.html", move html))
+        }
+        let csvs: Vec<str> = if rng.below(2) == 0 { ["x 00000000000040008000000000000004.csv"] } else { [] }
+        let (_, w) = checked(files, ["a.png"], csvs)?
+        assert w.pages.len() <= 5
+    }
+}

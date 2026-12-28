@@ -1,0 +1,173 @@
+namespace importer
+
+priv const MAX_DEPTH: u64 = 256
+
+/// Elements that have no content and no end tag.
+priv const VOID: [str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"
+]
+
+priv struct Node {
+    /// In lowercase; empty for a text.
+    tag: str = ""
+    text: str = ""
+    attributes: Vec<(str, str)> = []
+    children: Vec<u64> = []
+    parent: u64 = 0
+    line: u64
+}
+
+/// `nodes` is in the order of the text, after a node that holds everything.
+priv struct Document { nodes: Vec<Node>, malformed: Vec<(u64, str)> }
+
+@derive(Copy)
+priv struct TooDeep {}
+
+/// Reads any text as HTML. Unlike a browser, it never closes or moves an element on its own: Notion
+/// closes every tag, but puts blocks where HTML forbids them, as in a `p` inside a `p`.
+priv fn parse_html(text: str) -> Document fails { TooDeep } {
+    let source = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "�")
+    let len = source.len()
+    let doc = Document { nodes: [Node { line: 1 }], malformed: [] }
+    let open: Vec<u64> = [0]
+    let line: u64 = 1
+    let counted: u64 = 0
+    let at: u64 = 0
+    while at < len {
+        while counted < at {
+            if source.byte(counted) == '\n' { line += 1 }
+            counted += 1
+        }
+        let parent = open[open.len() - 1]
+        let next: u8 = if at + 1 < len { source.byte(at + 1) } else { 0 }
+        if source.byte(at) == '<' && std.text.is_ascii_alpha(next) {
+            let node = Node { line, parent }
+            let .Some(end) = read_tag(source, at + 1, mut node) else {
+                doc.malformed.push((line, node.tag.clone()))
+                break
+            }
+            at = end
+            let tag = node.tag.clone()
+            let id = doc.nodes.len()
+            doc.nodes.push(move node)
+            doc.nodes[parent].children.push(id)
+            if tag == "script" || tag == "style" {
+                at = find_end_tag(source, at, tag)
+                if at == len { doc.malformed.push((line, tag.clone())) }
+            }
+            if !is_one_of(VOID, tag) && source.byte(end - 2) != '/' {
+                if open.len() > MAX_DEPTH { fail TooDeep {} }
+                open.push(id)
+            }
+        } else if source.byte(at) == '<' && next == '/' {
+            let end = source.find_from(">", at) ?? len
+            let tag = std.text.ascii_lower_str(source[at + 2..end].trim())
+            let level = open.len() - 1
+            while level > 0 && doc.nodes[open[level]].tag != tag { level -= 1 }
+            if level == 0 {
+                doc.malformed.push((line, move tag))
+            } else {
+                for i in level + 1..open.len() { doc.malformed.push((doc.nodes[open[i]].line, doc.nodes[open[i]].tag.clone())) }
+                open.truncate(level)
+            }
+            at = if end < len { end + 1 } else { len }
+        } else if source.byte(at) == '<' && (next == '!' || next == '?') {
+            let rest: view str = source[at..]
+            let mark = if rest.starts_with("<!--") { "-->" } else { ">" }
+            let end = source.find_from(mark, at) ?? len
+            if end == len { doc.malformed.push((line, "!")) }
+            at = if end < len { end + mark.len() } else { len }
+        } else {
+            let end = source.find_from("<", at + 1) ?? len
+            let id = doc.nodes.len()
+            doc.nodes.push(Node { text: html.decode_entities(source[at..end].clone()), line, parent })
+            doc.nodes[parent].children.push(id)
+            at = end
+        }
+    }
+    for i in 1..open.len() {
+        let node = doc.nodes[open[i]]
+        if node.tag != "html" && node.tag != "body" { doc.malformed.push((node.line, node.tag.clone())) }
+    }
+    doc
+}
+
+/// Reads the name and the attributes of the start tag at `at`, and returns the position after it, or
+/// `.None` if the text ends first.
+priv fn read_tag(source: str, move at: u64, mut node: Node) -> Option<u64> {
+    let len = source.len()
+    let start = at
+    while at < len && !ends_name(source.byte(at)) { at += 1 }
+    node.tag = std.text.ascii_lower_str(source[start..at].clone())
+    loop {
+        while at < len && (std.text.is_ascii_space(source.byte(at)) || source.byte(at) == '/') { at += 1 }
+        if at >= len { return .None }
+        if source.byte(at) == '>' { return .Some(at + 1) }
+        let name_start = at
+        // A `=` where a name should start is part of the name.
+        at += 1
+        while at < len && !ends_name(source.byte(at)) && source.byte(at) != '=' { at += 1 }
+        let name = std.text.ascii_lower_str(source[name_start..at].clone())
+        while at < len && std.text.is_ascii_space(source.byte(at)) { at += 1 }
+        let value: str = ""
+        if at < len && source.byte(at) == '=' {
+            at += 1
+            while at < len && std.text.is_ascii_space(source.byte(at)) { at += 1 }
+            if at >= len { return .None }
+            let quote = source.byte(at)
+            let value_start = at
+            if quote == '"' || quote == '\'' {
+                value_start = at + 1
+                at = source.find_from(if quote == '"' { "\"" } else { "'" }, value_start) catch { NotFound { .. } => return .None }
+            } else {
+                while at < len && !std.text.is_ascii_space(source.byte(at)) && source.byte(at) != '>' { at += 1 }
+            }
+            value = html.decode_entities_in(source[value_start..at].clone(), .Attribute)
+            if quote == '"' || quote == '\'' { at += 1 }
+        }
+        if attribute(node, name).is_none() { node.attributes.push((move name, move value)) }
+    }
+}
+
+priv fn ends_name(c: u8) -> bool { std.text.is_ascii_space(c) || c == '/' || c == '>' }
+
+/// Where the end tag of a `script` or `style` starts, or the end of the text.
+priv fn find_end_tag(source: str, move at: u64, tag: str) -> u64 {
+    while (try source.find_from("</", at)).ok() is .Some(found) {
+        let end = found + 2 + tag.len()
+        if end <= source.len() && source.is_char_boundary(end) {
+            if std.text.ascii_lower_str(source[found + 2..end].clone()) == tag { return found }
+        }
+        at = found + 2
+    }
+    source.len()
+}
+
+priv fn attribute(node: Node, name: str) -> Option<str> {
+    for i in 0..node.attributes.len() {
+        if node.attributes[i].0 == name { return .Some(node.attributes[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn classes(node: Node) -> Vec<str> {
+    [c.clone() for c in (attribute(node, "class") ?? "").split(" ") if !c.trim().is_empty()]
+}
+
+priv fn has_class(node: Node, class: str) -> bool { classes(node).contains(class) }
+
+/// The first element inside `from`, in the order of the text, that has the class or, for a name
+/// without a dot, the tag.
+priv fn find_inside(nodes: Vec<Node>, from: u64, name: str) -> Option<u64> {
+    for child in nodes[from].children {
+        let found = if name.starts_with(".") { has_class(nodes[child], name[1..]) } else { nodes[child].tag == name }
+        if found { return .Some(child) }
+        if find_inside(nodes, child, name) is .Some(inner) { return .Some(inner) }
+    }
+    .None
+}
+
+priv fn is_one_of(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
