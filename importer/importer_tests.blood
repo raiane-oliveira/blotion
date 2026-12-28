@@ -208,6 +208,28 @@ test "text keeps styles, links and colors" {
     ]
 }
 
+test "an inline element doesn't break its paragraph" {
+    let styled: Vec<(str, str, core.Style)> = [
+        ("<b>", "</b>", .Bold), ("<strong>", "</strong>", .Bold), ("<i>", "</i>", .Italic), ("<em>", "</em>", .Italic), ("<u>", "</u>", .Underline)
+        ("<span style=\"border-bottom:0.05em solid\">", "</span>", .Underline), ("<s>", "</s>", .Strike), ("<del>", "</del>", .Strike)
+        ("<strike>", "</strike>", .Strike), ("<code>", "</code>", .Code), ("<a href=\"https://example.com\">", "</a>", .Link("https://example.com"))
+        ("<mark class=\"highlight-red\">", "</mark>", .Color(.Red)), ("<mark class=\"highlight-red_background\">", "</mark>", .Background(.Red))
+    ]
+    for (open, close, style) in styled {
+        let (blocks, problems) = convert_body("<p>a ${open}b${close} c</p>")?
+        assert blocks.len() == 1 && problems.is_empty()
+        assert blocks[0].text == core.RichText { text: "a b c", marks: [mark(2, 3, style.clone())] }
+    }
+    let plain: Vec<(str, str)> = [
+        ("<br/>", "a \n c"), ("<img src=\"x.png\"/>", "a  c"), ("<span class=\"icon\" data-emoji=\"🌱\"></span>", "a 🌱 c")
+        ("<span class=\"katex\"><annotation>x^2</annotation></span>", "a x^2 c"), ("<style>p { }</style>", "a  c"), ("<script>x</script>", "a  c")
+    ]
+    for (element, text) in plain {
+        let (blocks, _) = convert_body("<p>a $element c</p>")?
+        assert blocks.len() == 1 && blocks[0].text == core.RichText { text: text.clone() }
+    }
+}
+
 test "a link that can't be opened leaves its text" {
     let (blocks, problems) = convert_body("<p><a href=\"file:///etc/passwd\">a</a><a href=\"nota.pdf\">b</a><a href=\"#x\">c</a><a>d</a><a href=\"mailto:a@example.com\">e</a></p>")?
     assert blocks[0].text == core.RichText { text: "abcde", marks: [core.Mark { start: 4, end: 5, style: .Link("mailto:a@example.com") }] }

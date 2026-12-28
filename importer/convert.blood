@@ -11,9 +11,9 @@ priv const KNOWN_CLASSES: [str; 42] = [
 ]
 
 /// Elements that are part of a text. The others start a block.
-priv const INLINE: [str; 23] = [
-    "", "a", "abbr", "annotation", "b", "br", "cite", "code", "del", "em", "font", "i", "img", "label", "mark", "s", "small"
-    "span", "strike", "strong", "sub", "sup", "time"
+priv const INLINE: [str; 26] = [
+    "", "a", "abbr", "annotation", "b", "br", "cite", "code", "del", "em", "font", "i", "img", "label", "mark", "s", "script"
+    "small", "span", "strike", "strong", "style", "sub", "sup", "time", "u"
 ]
 
 /// Elements that only separate stretches of text when they are inside one.
@@ -323,8 +323,7 @@ priv fn convert_element(mut s: State, source: Source, index: u64, at: u64, paren
                 } else { check_classes(mut s, source, at, parent) }
                 convert_nodes(mut s, source, index, node.children, parent)?
             }
-            // The highlighter and the fonts of the page.
-            "script" | "style" | "link" | "meta" => {}
+            "link" | "meta" => {}
             _ => add_simplified(mut s, source, at, parent)?
         }
     }
