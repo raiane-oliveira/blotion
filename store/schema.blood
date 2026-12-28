@@ -100,5 +100,10 @@ priv fn migrations() -> Vec<sql.Migration> {
                 );
                 """,
         },
+        sql.Migration {
+            version: 2,
+            name: "add_database_trash",
+            up: "ALTER TABLE database ADD COLUMN deleted_at INTEGER;",
+        },
     ]
 }

@@ -1,0 +1,162 @@
+namespace store
+
+test "every kind of record is read back as it was" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        assert load()? == w
+        let changes = create_sample(mut h, mut w)?
+        save(w, changes)?
+        assert load()? == w
+        assert_indexed(w)?
+        save(w, h.undo(mut w)?)?
+        assert w == core.Workspace.new() && load()? == w
+        for table in ["page", "block", "database", "property", "value", "relation", "view", "page_fts"] {
+            assert sql.scalar<i64>("SELECT count(*) FROM \"$table\"", [])? == 0
+        }
+    }
+}
+
+/// How many rows of tables and indexes were written since the session began.
+priv fn written() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT total_changes()".scalar<i64>()? }
+
+test "moving an item writes only its record" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        save(w, create_sample(mut h, mut w)?)?
+        let last = core.OrderKey.parse("z")?
+        let edited = w.pages.get(page_id(0))?.edited_at
+        let property = w.properties.get(property_id(1))?
+        property.order = last.clone()
+        let view = w.views.get(view_id(0))?
+        view.order = last.clone()
+        let moves: Vec<core.Operation> = [
+            .MovePage { page: page_id(4), parent: .Database(database_id(0)), order: last.clone() }
+            .MovePage { page: page_id(2), parent: .Page(page_id(0)), order: last.clone() }
+            .EditProperty(move property)
+            .EditView(move view)
+        ]
+        for operation in moves {
+            let before = written()?
+            save(w, h.apply(mut w, [operation.clone()])?)?
+            assert written()? == before + 1
+        }
+        // Moving a block also edits its page, which has the time of the last edit.
+        let before = written()?
+        save(w, h.apply(mut w, [.MoveBlock { block: block_id(0), parent: .Some(block_id(7)), order: last.clone(), at: edited }])?)?
+        assert written()? == before + 2
+        assert load()? == w
+        assert_indexed(w)?
+    }
+}
+
+test "a relation keeps its order, and a link added at the end writes one row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        save(w, create_sample(mut h, mut w)?)?
+        let one_way = core.Property {
+            id: property_id(40), database: database_id(0), order: order(40)?, name: "Referências"
+            kind: .Relation { database: database_id(0), single: false, pair: .None }
+        }
+        save(w, h.apply(mut w, [.CreateProperty { property: move one_way, pair: .None }])?)?
+        let lists: Vec<(Vec<u64>, i64)> = [
+            ([3, 4], 2), ([3, 4, 5], 1), ([3, 5], 1), ([3, 4, 5], 2), ([5, 3, 4], 2), ([4, 5], 3), ([5, 4, 3], 2), ([], 3)
+        ]
+        for (rows, links) in lists {
+            let before = written()?
+            let value = core.Value.Relation([page_id(r) for r in rows])
+            save(w, h.apply(mut w, [.SetValue { cell: cell(4, 40), value: .Some(move value), at: time(1) }])?)?
+            // One more for the page, which has the time of the last edit.
+            assert written()? <= before + links + 1
+            assert sql"SELECT count(*) FROM value WHERE property_id = ${uuid(40).text()}".scalar<i64>()? == 0
+            assert load()? == w
+        }
+    }
+}
+
+test "a disk error at any point of a save leaves all of it or none, and saving again completes it" {
+    provide { std.sys.Clock.Fixed } {
+        let (start, history) = (core.Workspace.new(), core.History.new())
+        let image = provide { bsqlite.TraceDisk } {
+            provide { std.sys.SimFs } {
+                prepare(DB)?
+                provide { sql.sqlite.Open(DB, .{}), Durable } { save(start, create_sample(mut history, mut start)?)? }
+                std.sys.Fs.read(DB)?
+            }
+        }
+        let after = start.clone()
+        let changes = history.apply(mut after, [
+            .DeleteBlock { block: block_id(18), at: time(9) }
+            .RemovePage(page_id(5))
+            .EditBlock { block: block_id(0), edit: .Text(plain("depois")), at: time(9) }
+            .SetValue { cell: cell(3, 18), value: .Some(.Relation([page_id(4)])), at: time(9) }
+            .CreatePage(core.Page { id: page_id(30), parent: .Root, order: order(30)?, created_at: time(9), edited_at: time(9) })
+        ])?
+        for kind in 0..5 {
+            let enough: u64 = if kind == 1 || kind == 2 { 10 } else { 1 }
+            let successes: u64 = 0
+            loop (n: u64 = 1) {
+                let failed = provide { bsqlite.TraceDisk } {
+                    provide { std.sys.SimFs } {
+                        std.sys.Fs.make_dir_all("/data")?
+                        std.sys.Fs.write(DB, image)?
+                        let done = provide { sql.sqlite.Open(DB, .{}), Durable } {
+                            let room = std.sys.Fs.read(DB)?.len()
+                            std.sim.Disk.faults(if kind == 4 { std.sim.SimFsFaults { eio_at: 0, space: room + n * 4096 } } else { fault(kind, n) })
+                            let done: Option<()> = try save(after, changes)
+                            std.sim.Disk.faults(fault(0, 0))
+                            // A full disk also stops the pool from replacing its connection, so then
+                            // only a new session can go on.
+                            if kind < 4 {
+                                let found = load()?
+                                assert found == after || done.is_none() && found == start
+                                assert_indexed(found)?
+                                save(after, changes)?
+                            }
+                            done
+                        }
+                        provide { sql.sqlite.Open(DB, .{}), Durable } {
+                            let found = load()?
+                            assert found == after || kind == 4 && done.is_none() && found == start
+                            assert_indexed(found)?
+                            save(after, changes)?
+                            assert load()? == after
+                            assert_indexed(after)?
+                        }
+                        done.is_none()
+                    }
+                }
+                successes = if failed { 0 } else { successes + 1 }
+                if successes == enough {
+                    assert n > enough || kind == 1 || kind == 2
+                    break
+                }
+                continue(n + 1)
+            }
+        }
+    }
+}
+
+test "a database at version 1 gains the trash of databases and keeps its data" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            prepare_with(DB, [migrations()[0].clone()])?
+            let (page, database, title) = (uuid(0).text(), uuid(1).text(), uuid(2).text())
+            provide { sql.sqlite.Open(DB, .{}) } {
+                add_page(page, "Programação", "")?
+                let _ = sql"INSERT INTO database VALUES($database, $page, 'Cursos', NULL)".exec()?
+                let _ = sql"INSERT INTO property VALUES($title, $database, 'V', 'Nome', 'title', '{}')".exec()?
+            }
+            prepare(DB)?
+            assert title_in("$BACKUPS/blotion.db.1970-01-01.v1.bak")? == "Programação"
+            provide { sql.sqlite.Open(DB, .{}), Durable } {
+                let w = load()?
+                assert w.databases.get(database_id(1))? == core.Database { id: database_id(1), page: page_id(0), title: "Cursos" }
+                assert w.pages.get(page_id(0))?.title == "Programação" && w.properties.len() == 1
+                assert search(w, "programacao")? == [page_id(0)]
+                let h = core.History.new()
+                save(w, h.apply(mut w, [.DeleteDatabase { database: database_id(1), at: time(3) }])?)?
+                assert load()? == w && w.databases.get(database_id(1))?.deleted_at == .Some(time(3))
+            }
+        }
+    }
+}

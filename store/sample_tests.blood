@@ -1,0 +1,260 @@
+namespace store
+
+priv fn uuid(n: u64) -> std.Uuid { std.Uuid.v7_from(n, 0, 0) }
+priv fn page_id(n: u64) -> core.PageId { core.PageId { uuid: uuid(n) } }
+priv fn block_id(n: u64) -> core.BlockId { core.BlockId { uuid: uuid(n) } }
+priv fn database_id(n: u64) -> core.DatabaseId { core.DatabaseId { uuid: uuid(n) } }
+priv fn property_id(n: u64) -> core.PropertyId { core.PropertyId { uuid: uuid(n) } }
+priv fn view_id(n: u64) -> core.ViewId { core.ViewId { uuid: uuid(n) } }
+priv fn choice_id(n: u64) -> core.ChoiceId { core.ChoiceId { uuid: uuid(n) } }
+priv fn time(ns: i64) -> std.time.Timestamp { std.time.Timestamp { ns } }
+priv fn hash() -> core.AssetHash fails { core.Error } {
+    core.AssetHash.parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+}
+priv fn order(n: u64) -> core.OrderKey fails { core.Error } { core.OrderKey.parse("${n + 100}V")? }
+priv fn day(month: u8, day: u8) -> std.time.Date {
+    std.time.Date { year: 2026, month: std.time.Month(month), day: std.time.Day(day) }
+}
+priv fn moment(nano: u32) -> std.time.DateTime {
+    let time = std.time.TimeOfDay {
+        hour: std.time.Hour(9), minute: std.time.Minute(5), second: std.time.Second(7), nano: std.time.Nano(nano)
+    }
+    std.time.DateTime { date: day(12, 28), time }
+}
+priv fn choice(n: u64, name: str, color: Option<core.Color>) -> core.Choice {
+    core.Choice { id: choice_id(n), name: name.clone(), color }
+}
+priv fn plain(text: str) -> core.RichText { core.RichText { text: text.clone() } }
+priv fn cell(row: u64, property: u64) -> core.Cell { core.Cell { row: page_id(row), property: property_id(property) } }
+
+/// The rows of database 0 are the pages 3, 4 and 5.
+priv const ROWS: [u64; 3] = [3, 4, 5]
+
+/// One of each kind of block, the first ones with one of each style and color.
+priv fn sample_blocks() -> Vec<core.Block> fails { core.Error } {
+    let marks: Vec<core.Mark> = []
+    for style in [
+        core.Style.Bold, .Italic, .Underline, .Strike, .Code, .Link("https://example.com/?q=\"a\""), .Color(.Orange)
+        .Background(.Gray), .Mention(page_id(1))
+    ] {
+        marks.push(core.Mark { start: 0, end: 6, style: style.clone() })
+    }
+    let kinds: Vec<core.BlockKind> = [
+        .Paragraph, .Heading1, .Heading2, .Heading3, .Bulleted, .Numbered, .Todo(true), .Toggle, .Quote, .Divider
+        .Callout(.Some(.Native { name: "bulb", color: .Yellow })), .Callout(.None), .Code("blood"), .Image(hash()?)
+        .Bookmark { url: "https://example.com", title: "Exemplo", description: "Um site", favicon: .Some(hash()?) }
+        .Bookmark { url: "https://example.org", title: "", description: "", favicon: .None }
+        .PageLink(page_id(99)), .Subpage(page_id(1)), .Database { database: database_id(0), full_page: true }
+        .Columns, .Column(0.375), .Column(0.625)
+    ]
+    let blocks: Vec<core.Block> = []
+    for i in 0..kinds.len() {
+        blocks.push(core.Block {
+            id: block_id(i)
+            page: page_id(0)
+            parent: if kinds[i] is .Column(_) { .Some(block_id(19)) } else { .None }
+            order: order(i)?
+            kind: kinds[i].clone()
+            text: if i == 0 { core.RichText { text: "ação\n\"nova\"", marks: marks.clone() } } else { plain("Bloco $i") }
+            color: if i < COLORS.len { .Some(COLORS[i]) } else { .None }
+            background: if i < COLORS.len { .Some(COLORS[COLORS.len - 1 - i]) } else { .None }
+        })
+    }
+    blocks
+}
+
+/// One of each kind of property, in database 0, but for the last one, the `Title` of database 1.
+priv fn sample_properties() -> Vec<core.Property> fails { core.Error } {
+    let gauge = core.Gauge { total: 0.1, color: .Some(.Pink), show_number: false }
+    let kinds: Vec<core.PropertyKind> = [
+        .Title, .Text, .Number { format: .Plain, decimals: .None, display: .Number }
+        .Select([choice(0, "Back-end", .Some(.Blue)), choice(1, "DevOps", .None)])
+        .MultiSelect([choice(2, "livro", .None), choice(3, "curso", .None)])
+        .Status { todo: [choice(4, "A fazer", .None)], doing: [choice(5, "Fazendo", .None)], done: [choice(6, "Feito", .None)] }
+        .Date, .Checkbox, .Url, .Email, .Phone, .Files, .CreatedTime, .LastEditedTime, .CreatedBy, .LastEditedBy
+        .Id { prefix: "N-", next: std.u64.MAX - 1000 }
+        .Relation { database: database_id(0), single: true, pair: .None }
+        .Relation { database: database_id(0), single: false, pair: .Some(property_id(19)) }
+        .Relation { database: database_id(0), single: false, pair: .Some(property_id(18)) }
+        .Rollup { relation: property_id(18), property: property_id(2), calculation: .Some(.Average) }
+        .Rollup { relation: property_id(18), property: property_id(2), calculation: .None }
+        .Formula("prop(\"Total\") / 2"), .Person
+        .Button { label: "Zerar", actions: [
+            .SetValue { property: property_id(2), value: .None }, .SetValue { property: property_id(2), value: .Some(.Number(0.0)) }
+            .AddRow(database_id(1)), .OpenPage(page_id(3)), .OpenUrl("https://example.com")
+        ] }
+        .Place
+        .Number { format: .Real, decimals: .Some(2), display: .Bar(gauge) }
+        .Number { format: .Percent, decimals: .Some(0), display: .Ring(core.Gauge {}) }
+        .Title
+    ]
+    let last = kinds.len() - 1
+    [core.Property {
+        id: property_id(i)
+        database: database_id(if i == last { 1 } else { 0 })
+        order: order(i)?
+        name: "Propriedade $i"
+        kind: kinds[i].clone()
+    } for i in 0..kinds.len()]
+}
+
+/// One value of each kind that a row can have, in row 3.
+priv fn sample_values() -> Vec<(u64, core.Value)> fails { core.Error } {
+    [
+        (1, .Text(core.RichText { text: "Olá", marks: [core.Mark { start: 0, end: 4, style: .Bold }] }))
+        (2, .Number(0.1))
+        (3, .Select(choice_id(1)))
+        (4, .MultiSelect([choice_id(3), choice_id(2)]))
+        (5, .Status(choice_id(5)))
+        (6, .Date(.Times { start: moment(0), end: moment(120) }))
+        (7, .Checkbox(false))
+        (8, .Url("https://example.com/site"))
+        (9, .Email("ana@example.com"))
+        (10, .Phone("+55 81 5555-0100"))
+        (11, .Files([core.File { asset: hash()?, name: "apostila.pdf" }]))
+        (17, .Relation([page_id(4)]))
+        (18, .Relation([page_id(5), page_id(3), page_id(4)]))
+        (23, .Person(["Ana", "Bia"]))
+        (25, .Place { text: "Recife", coordinates: .Some(core.Coordinates { latitude: -8.05, longitude: -34.9 }) })
+    ]
+}
+
+/// The values that no row can have, and other forms of the ones it can.
+priv fn unstored_values() -> Vec<core.Value> {
+    [
+        .Title("Livro"), .CreatedTime(time(std.i64.MIN)), .LastEditedTime(time(std.i64.MAX)), .CreatedBy("Ana"), .LastEditedBy("Bia")
+        .Id(std.u64.MAX), .Rollup(.List([.Text("a"), .Number(-0.5), .Checkbox(true), .List([])])), .Formula(.Date(.Day(day(2, 28))))
+        .Date(.Day(day(1, 2))), .Date(.Time(moment(999_999_999))), .Date(.Days { start: day(1, 2), end: day(12, 31) })
+        .Place { text: "Olinda", coordinates: .None }
+    ]
+}
+
+priv fn sample_views() -> Vec<core.View> fails { core.Error } {
+    let view = core.View { id: view_id(0), database: database_id(0), block: block_id(18), order: order(0)? }
+    let conditions: Vec<core.Condition> = [
+        .Empty, .NotEmpty, .IsNot(.Select(choice_id(0))), .Contains(.MultiSelect([choice_id(2)])), .NotContains(.Relation([page_id(3)]))
+        .StartsWith("a"), .EndsWith("z"), .Less(.Number(1.0)), .AtMost(.Number(2.0)), .Greater(.Number(3.0)), .AtLeast(.Number(4.0))
+        .Within(.Past { count: std.u32.MAX, period: .Day }), .Within(.This(.Week)), .Within(.Next { count: 2, period: .Month })
+        .Within(.This(.Year))
+    ]
+    for value in unstored_values() { conditions.push(.Is(value.clone())) }
+    let rules: Vec<core.Filter> = []
+    for condition in conditions {
+        let property = match condition {
+            .IsNot(_) => 3
+            .Contains(_) => 4
+            .NotContains(_) => 18
+            _ => 2u64
+        }
+        rules.push(.Rule { property: property_id(property), condition: condition.clone() })
+    }
+    let full = view.clone()
+    full.id = view_id(1)
+    full.order = order(1)?
+    full.name = "Por área"
+    full.kind = .Board
+    full.filter = .All([.Any(move rules), .All([])])
+    full.sorts = [core.Sort { property: property_id(2), descending: true }, core.Sort { property: property_id(0) }]
+    full.group = .Some(core.Grouping {
+        property: property_id(3)
+        order: .Descending
+        hide_empty: true
+        groups: [
+            core.GroupState { key: .Empty, hidden: true }, core.GroupState { key: .Choice(choice_id(1)), collapsed: true }
+            core.GroupState { key: .Checkbox(true) }, core.GroupState { key: .Text("A") }, core.GroupState { key: .Date(day(3, 1)) }
+            core.GroupState { key: .Number(2.5) }
+        ]
+    })
+    full.subgroup = .Some(core.Grouping {
+        property: property_id(18), by: .Number { start: -1.0, size: 0.5 }, groups: [core.GroupState { key: .Page(page_id(5)) }]
+    })
+    full.colors = [
+        core.ColorRule { filter: .All([]), color: .Green }
+        core.ColorRule { filter: .Any([]), target: .Cell(property_id(2)), color: .Red }
+    ]
+    full.properties = [core.ViewProperty { property: property_id(0) }]
+    for i in 0..CALCULATIONS.len {
+        full.properties.push(core.ViewProperty {
+            property: property_id(i + 1), visible: false, width: .Some(240), calculation: .Some(CALCULATIONS[i])
+        })
+    }
+    full.parent_item = .Some(property_id(17))
+    full.wrap = true
+    full.page_icon = false
+    full.row_limit = .Some(50)
+    full.open_in = .Center
+    full.frozen = 2
+    full.vertical_lines = false
+    full.card_size = .Large
+    full.preview = .Files(property_id(11))
+    full.image_fit = .Contain
+    full.color_columns = true
+
+    let other = view.clone()
+    other.id = view_id(2)
+    other.order = order(2)?
+    other.kind = .List
+    other.group = .Some(core.Grouping { property: property_id(1), by: .Initial, order: .Ascending })
+    other.subgroup = .Some(core.Grouping { property: property_id(6), by: .Date(.Month) })
+    other.preview = .Cover
+    other.card_size = .Small
+    other.open_in = .Full
+    let last = view.clone()
+    last.id = view_id(3)
+    last.order = order(3)?
+    last.kind = .Gallery
+    last.preview = .Content
+    [move view, move full, move other, move last]
+}
+
+/// Every kind of record, with every variant that `core` has somewhere in it.
+priv fn sample_records() -> Vec<core.Record> fails { core.Error } {
+    let page = core.Page { id: page_id(0), parent: .Root, order: order(0)?, title: "Programação", created_at: time(std.i64.MIN), edited_at: time(1) }
+    let records: Vec<core.Record> = [
+        .Page(core.Page { icon: .Some(.Emoji("👩‍💻")), cover: .Some(hash()?), ..page.clone() })
+        .Page(core.Page {
+            id: page_id(1), parent: .Page(page_id(0)), icon: .Some(.Native { name: "code", color: .Purple })
+            font: .Serif, width: .Full, deleted_at: .Some(time(5)), ..page.clone()
+        })
+        .Page(core.Page { id: page_id(2), parent: .Page(page_id(1)), icon: .Some(.Image(hash()?)), font: .Mono, ..page.clone() })
+        .Database(core.Database { id: database_id(0), page: page_id(0), title: "Cursos", icon: .Some(.Emoji("📚")) })
+        .Database(core.Database { id: database_id(1), page: page_id(0), title: "Links", deleted_at: .Some(time(7)) })
+    ]
+    for i in 0..ROWS.len {
+        let row = ROWS[i]
+        records.push(.Page(core.Page { id: page_id(row), parent: .Database(database_id(0)), order: order(i)?, title: "Linha $row", ..page.clone() }))
+        // Above what fits in the integers of SQLite, with room for new rows.
+        records.push(.Value { cell: cell(row, 16), value: .Id(std.u64.MAX - 1001 - i) })
+        records.push(.Value { cell: cell(row, 19), value: .Relation([page_id(3)]) })
+    }
+    for block in sample_blocks()? { records.push(.Block(block.clone())) }
+    for property in sample_properties()? { records.push(.Property(property.clone())) }
+    for (property, value) in sample_values()? { records.push(.Value { cell: cell(3, property), value: value.clone() }) }
+    for view in sample_views()? { records.push(.View(view.clone())) }
+    records
+}
+
+/// Applies the sample to an empty workspace.
+priv fn create_sample(mut h: core.History, mut w: core.Workspace) -> Vec<core.Change> fails { core.Error } {
+    h.apply(mut w, [.SetRecords { write: sample_records()?, erase: [] }])?
+}
+
+/// Checks the index against the texts of the whole workspace.
+priv fn assert_indexed(w: core.Workspace) needs { sql.Db } fails { sql.Error } {
+    let all: Set<core.PageId> = Set.new()
+    for id in w.pages.keys_view() { all.insert(id) }
+    let bodies = page_bodies(w, all)
+    let rows = sql"""
+        SELECT page.id, page_fts.title, page_fts.body FROM page_fts JOIN page ON page.key = page_fts.rowid
+        """.query_as<Indexed>()?
+    assert rows.len() == w.pages.len()
+    assert sql"SELECT count(*) FROM page_fts".scalar<i64>()? == w.pages.len().to_i64()
+    for r in rows {
+        let id = core.PageId { uuid: std.Uuid.parse(r.id) ?? std.Uuid.nil() }
+        assert w.pages.get_view(id) is .Some(page) && page.title == r.title
+        assert r.body == (bodies.get_cloned(id) ?? "")
+    }
+}
+
+@derive(sql.Row)
+priv struct Indexed { id: str, title: str, body: str }

@@ -1,0 +1,76 @@
+namespace store
+
+/// The pages outside the trash that have every word of `text`, best match first. Accents and case
+/// don't matter, and each word also matches the start of a longer one.
+///
+/// The index covers the trash too, so putting a page or database there, or taking it back, changes
+/// no page inside it. `w` is what tells them apart.
+pub fn search(w: core.Workspace, text: str) -> Vec<core.PageId> needs { sql.Db } fails { sql.Error } {
+    let words = [word.clone() for word in text.split(" ") if !word.is_empty()]
+    if words.is_empty() { return [] }
+    // Quotes keep FTS5 from reading the text as its query language.
+    let query = std.text.join(["\"${word.replace("\"", "\"\"")}\"*" for word in words], " ")
+    let ids = sql.column<str>(sql"""
+        SELECT page.id FROM page_fts JOIN page ON page.key = page_fts.rowid
+        WHERE page_fts MATCH $query
+        ORDER BY bm25(page_fts)
+        """)?
+    let found: Vec<core.PageId> = []
+    for id in ids {
+        let page = core.PageId { uuid: std.Uuid.parse(id) catch { _ => fail .Decode } }
+        if w.pages.contains(page) && !w.in_trash(page) { found.push(page) }
+    }
+    found
+}
+
+/// Writes the texts of `pages` in the index, except of those where nothing changed: replacing them
+/// costs in proportion to the size of the page.
+priv fn index_pages(w: core.Workspace, pages: Set<core.PageId>) needs { sql.Db } fails { sql.Error } {
+    let bodies = page_bodies(w, pages)
+    for id in pages.items_view() {
+        let .Some(page) = w.pages.get_view(id) else { continue }
+        let body = bodies.get_cloned(id) ?? ""
+        let key = sql"SELECT key FROM page WHERE id = ${id.uuid.text()}".scalar<i64>()?
+        let before = sql"SELECT title, body FROM page_fts WHERE rowid = $key".query_opt<PageTexts>()?
+        if before is .Some(texts) {
+            if texts.title == page.title && texts.body == body { continue }
+            let _ = sql"DELETE FROM page_fts WHERE rowid = $key".exec()?
+        }
+        let _ = sql"INSERT INTO page_fts(rowid, title, body) VALUES($key, ${page.title}, $body)".exec()?
+    }
+}
+
+@derive(sql.Row)
+priv struct PageTexts { title: str, body: str }
+
+/// What can be found in each page besides its title: the texts of its blocks and, in a row, the
+/// values that are text by themselves. An option or a related page has its name in another record,
+/// and renaming it would rewrite the index of every row that uses it.
+priv fn page_bodies(w: core.Workspace, pages: Set<core.PageId>) -> Map<core.PageId, str> {
+    // By id, so that the same page always gives the same body.
+    let texts: Map<core.PageId, Vec<(std.Uuid, str)>> = Map.new()
+    for b in w.blocks.values_view() {
+        if !pages.contains(b.page) { continue }
+        if !b.text.text.is_empty() { texts.push_entry(b.page, (b.id.uuid, b.text.text.clone())) }
+        if b.kind is .Bookmark { url, title, description, .. } {
+            texts.push_entry(b.page, (b.id.uuid, "$title\n$description\n$url"))
+        }
+    }
+    let cells = w.values.keys_view()
+    let values = w.values.values_view()
+    for i in 0..cells.len() {
+        if !pages.contains(cells[i].row) { continue }
+        let text = match values[i] {
+            .Text(text) => text.text.clone()
+            .Url(text) | .Email(text) | .Phone(text) | .Place { text, .. } => text.clone()
+            .Files(files) => std.text.join([f.name.clone() for f in files], "\n")
+            .Person(names) => std.text.join(names, "\n")
+            _ => continue
+        }
+        texts.push_entry(cells[i].row, (cells[i].property.uuid, move text))
+    }
+    Map.map_values(move texts) { move parts =>
+        parts.sort()
+        std.text.join([text.clone() for (_, text) in parts], "\n")
+    }
+}

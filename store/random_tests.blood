@@ -1,0 +1,154 @@
+namespace store
+
+/// How many kinds of operation there are.
+priv const OPERATIONS: u64 = 23
+
+priv fn pick<T: std.Copy>(mut rng: std.rand.Rng, items: [T]) -> Option<T> {
+    if items.is_empty() { .None } else { .Some(items[rng.below(items.len())]) }
+}
+
+priv fn pick_page(mut rng: std.rand.Rng, w: core.Workspace) -> core.PageId { pick(mut rng, w.pages.keys_view()) ?? page_id(0) }
+
+/// An operation of the kind numbered `kind`, over what is in `w`. Its contents come from the sample,
+/// which has every variant, and the ids of new records are few, so that erased ones come back. `core`
+/// refuses many of them, which leaves nothing to save.
+priv fn random_operation(mut rng: std.rand.Rng, w: core.Workspace, kind: u64, at: std.time.Timestamp) -> core.Operation fails { core.Error, NotFound } {
+    let page = pick_page(mut rng, w)
+    let new = 40 + rng.below(12)
+    let place = order(rng.below(400))?
+    let block = pick(mut rng, w.blocks.keys_view()) ?? block_id(0)
+    let database = pick(mut rng, w.databases.keys_view()) ?? database_id(0)
+    let property = pick(mut rng, w.properties.keys_view()) ?? property_id(0)
+    let view = pick(mut rng, w.views.keys_view()) ?? view_id(0)
+    let blocks = sample_blocks()?
+    let sampled = blocks[rng.below(blocks.len())].clone()
+    let parent: core.Parent = match rng.below(4) {
+        0 => .Root
+        1 => .Page(page)
+        _ => .Database(database)
+    }
+    match kind {
+        0 => .CreatePage(core.Page { id: page_id(new), parent, order: move place, title: "Página $new", created_at: at, edited_at: at })
+        1 => .RemovePage(page)
+        2 => .EditPage { page, edit: match rng.below(4) {
+            0 => .Title("título ${rng.below(100)}")
+            1 => .Icon(.Some(.Emoji("🌱")))
+            2 => .Cover(.None)
+            _ => .Font(FONTS[rng.below(3)])
+        }, at }
+        3 => .MovePage { page, parent: if w.pages.get(page)?.parent is .Database(d) { .Database(d) } else { parent }, order: move place }
+        4 => .DeletePage { page, at }
+        5 => .RestorePage(page)
+        6 => {
+            let child = core.Block { id: block_id(new + 20), page, parent: .Some(block_id(new)), order: order(0)?, kind: .Paragraph, text: plain("filho") }
+            if sampled.kind is .Columns { child.kind = .Column(1.0) }
+            .CreateBlock { block: core.Block { id: block_id(new), page, parent: .None, order: move place, ..sampled.clone() }, inside: [move child], at }
+        }
+        7 => .EditBlock { block, edit: match rng.below(4) {
+            0 => .Text(plain("texto ${rng.below(100)}"))
+            1 => .Kind(sampled.kind.clone())
+            2 => .Color(sampled.color)
+            _ => .Background(sampled.background)
+        }, at }
+        8 => .MoveBlock { block, parent: if rng.below(2) == 0 { .None } else { pick(mut rng, w.blocks.keys_view()) }, order: move place, at }
+        9 => .DeleteBlock { block, at }
+        10 => .CreateDatabase {
+            database: core.Database { id: database_id(new), page, title: "Base $new" }
+            title: core.Property { id: property_id(new + 20), database: database_id(new), order: move place, name: "Nome", kind: .Title }
+        }
+        11 => .EditDatabase(core.Database { title: "Base ${rng.below(100)}", ..w.databases.get(database)? })
+        12 => .RemoveDatabase(database)
+        13 => {
+            let kinds = sample_properties()?
+            let new_kind = kinds[rng.below(kinds.len())].kind.clone()
+            let pair: Option<core.Property> = .None
+            // Half of the time, a relation with two sides.
+            if rng.below(2) == 0 {
+                let to = pick(mut rng, w.databases.keys_view()) ?? database
+                new_kind = .Relation { database: to, single: false, pair: .Some(property_id(new + 20)) }
+                pair = .Some(core.Property {
+                    id: property_id(new + 20), database: to, order: order(rng.below(400))?, name: "Volta"
+                    kind: .Relation { database, single: false, pair: .Some(property_id(new)) }
+                })
+            } else if new_kind is .Id { .. } { new_kind = .Id { prefix: "R" } }
+            .CreateProperty { property: core.Property { id: property_id(new), database, order: move place, name: "Nova", kind: move new_kind }, pair: move pair }
+        }
+        14 => {
+            let edited = w.properties.get(property)?
+            edited.name = "Nome ${rng.below(100)}"
+            // Erases an option, which takes the values that have it.
+            if edited.kind is .Select(choices) && !choices.is_empty() { edited.kind = .Select(choices.slice(0, choices.len() - 1)) }
+            .EditProperty(move edited)
+        }
+        15 => .DeleteProperty(property)
+        16 => {
+            let rows = [p.id for p in w.pages.values_view() if p.parent is .Database(_)]
+            let row = pick(mut rng, rows) ?? page
+            let owned = [p.id for p in w.properties.values_view() if w.pages.get(row)?.parent == .Database(p.database)]
+            let filled = pick(mut rng, owned) ?? property
+            let known = [v.clone() for (_, v) in sample_values()?]
+            let value = known[rng.below(known.len())].clone()
+            if w.properties.get(filled)?.kind is .Relation { database: to, .. } {
+                value = .Relation([p.id for p in w.pages.values_view() if p.parent == .Database(to) && rng.below(2) == 0])
+            }
+            .SetValue { cell: core.Cell { row, property: filled }, value: if rng.below(4) == 0 { .None } else { .Some(move value) }, at }
+        }
+        17 | 18 => {
+            let views = sample_views()?
+            let v = views[rng.below(views.len())].clone()
+            v.order = move place
+            v.id = if kind == 17 { view_id(new) } else { view }
+            if kind == 18 { v.name = "Visão ${rng.below(100)}" }
+            if kind == 17 { .CreateView(move v) } else { .EditView(move v) }
+        }
+        19 => .DeleteView(view)
+        20 => .SetRecords { write: [.Page(core.Page { title: "reescrita", ..w.pages.get(page)? })], erase: if w.views.contains(view) { [.View(view)] } else { [] } }
+        21 => .DeleteDatabase { database, at }
+        _ => .RestoreDatabase(database)
+    }
+}
+
+test "after random operations, undos and redos, what is saved is what is in memory" (seed: u64) {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk } {
+        provide { std.sys.SimFs } {
+            let rng = std.rand.Rng { state: seed }
+            let (w, h) = (core.Workspace.new(), core.History.new())
+            let applied = Vec.filled<u64>(OPERATIONS, 0)
+            prepare(DB)?
+            provide { sql.sqlite.Open(DB, .{}), Durable } { save(w, create_sample(mut h, mut w)?)? }
+            // Undoing goes back to the sample, and no further.
+            h = core.History.new()
+            for session in 0..6u64 {
+                provide { sql.sqlite.Open(DB, .{}), Durable } {
+                    assert load()? == w
+                    assert_indexed(w)?
+                    // Back to where there is something for every kind of operation.
+                    while w.views.len() < 4 { save(w, h.undo(mut w)?)? }
+                    for step in 0..20 + rng.below(60) {
+                        let at = time((session * 100 + step).to_i64())
+                        let changes = match rng.below(8) {
+                            0 | 1 => h.undo(mut w)?
+                            2 => h.redo(mut w)?
+                            _ => {
+                                let kind = rng.below(OPERATIONS)
+                                // Half of the time, the one that worked the fewest times.
+                                if rng.below(2) == 0 { for k in 0..OPERATIONS { if applied[k] < applied[kind] { kind = k } } }
+                                let result: Option<Vec<core.Change>> = try {
+                                    h.apply(mut w, [random_operation(mut rng, w, kind, at)?])?
+                                }
+                                if result.is_some() { applied[kind] += 1 }
+                                result ?? []
+                            }
+                        }
+                        save(w, changes)?
+                    }
+                }
+            }
+            provide { sql.sqlite.Open(DB, .{}), Durable } {
+                assert load()? == w
+                assert_indexed(w)?
+            }
+            for kind in 0..OPERATIONS { assert applied[kind] > 0 }
+        }
+    }
+}

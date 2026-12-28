@@ -1,0 +1,168 @@
+namespace store
+
+/// Reads everything that was saved. Fails with `Error.Corrupt` for a record that can't be read, and
+/// with a `core.Error` when the records can be read but break a rule of `core.Workspace` together.
+pub fn load() -> core.Workspace needs { sql.Db } fails { Error, sql.Error, core.Error } {
+    let records: Vec<core.Record> = []
+    for r in sql"""
+        SELECT id, parent_page_id, database_id, order_key, title, icon, cover, font, width, created_at, edited_at, deleted_at
+        FROM page
+        """.query_as<PageRow>()? {
+        records.push(.Page(read_page(r) catch { _ => fail .Corrupt { table: "page", id: r.id.clone() } }))
+    }
+    for r in sql"SELECT id, page_id, parent_id, order_key, kind, text, marks, attributes FROM block".query_as<BlockRow>()? {
+        records.push(.Block(read_block(r) catch { _ => fail .Corrupt { table: "block", id: r.id.clone() } }))
+    }
+    for r in sql"SELECT id, page_id, title, icon, deleted_at FROM database".query_as<DatabaseRow>()? {
+        records.push(.Database(read_database(r) catch { _ => fail .Corrupt { table: "database", id: r.id.clone() } }))
+    }
+    for r in sql"SELECT id, database_id, order_key, name, kind, config FROM property".query_as<PropertyRow>()? {
+        records.push(.Property(read_property(r) catch { _ => fail .Corrupt { table: "property", id: r.id.clone() } }))
+    }
+    for r in sql"SELECT row_id, property_id, value FROM value".query_as<ValueRow>()? {
+        let (cell, value) = read_cell_value(r) catch {
+            _ => fail .Corrupt { table: "value", id: "${r.row_id} ${r.property_id}" }
+        }
+        records.push(.Value { cell, value: move value })
+    }
+    let relations: Map<core.Cell, Vec<core.PageId>> = Map.new()
+    for r in sql"SELECT source_id, property_id, target_id FROM relation ORDER BY property_id, source_id, position".query_as<RelationRow>()? {
+        let (cell, target) = read_relation(r) catch {
+            _ => fail .Corrupt { table: "relation", id: "${r.source_id} ${r.property_id} ${r.target_id}" }
+        }
+        relations.push_entry(cell, target)
+    }
+    let entries = Map.into_entries(move relations)
+    for (cell, pages) in move entries { records.push(.Value { cell, value: .Relation(move pages) }) }
+    for r in sql"SELECT id, database_id, block_id, order_key, name, kind, config FROM \"view\"".query_as<ViewRow>()? {
+        records.push(.View(read_view(r) catch { _ => fail .Corrupt { table: "view", id: r.id.clone() } }))
+    }
+
+    let w = core.Workspace.new()
+    let _ = w.apply(.SetRecords { write: move records, erase: [] })?
+    w
+}
+
+@derive(sql.Row)
+priv struct PageRow {
+    id: str
+    parent_page_id: Option<str>
+    database_id: Option<str>
+    order_key: str
+    title: str
+    icon: Option<str>
+    cover: Option<str>
+    font: str
+    width: str
+    created_at: i64
+    edited_at: i64
+    deleted_at: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct BlockRow {
+    id: str
+    page_id: str
+    parent_id: Option<str>
+    order_key: str
+    kind: str
+    text: str
+    marks: str
+    attributes: str
+}
+
+@derive(sql.Row)
+priv struct DatabaseRow { id: str, page_id: str, title: str, icon: Option<str>, deleted_at: Option<i64> }
+
+@derive(sql.Row)
+priv struct PropertyRow { id: str, database_id: str, order_key: str, name: str, kind: str, config: str }
+
+@derive(sql.Row)
+priv struct ValueRow { row_id: str, property_id: str, value: str }
+
+@derive(sql.Row)
+priv struct RelationRow { source_id: str, property_id: str, target_id: str }
+
+@derive(sql.Row)
+priv struct ViewRow { id: str, database_id: str, block_id: str, order_key: str, name: str, kind: str, config: str }
+
+priv fn read_page(r: PageRow) -> core.Page fails { std.json.Bad, std.Malformed, core.Error } {
+    core.Page {
+        id: core.PageId { uuid: parse_id(r.id)? }
+        parent: match (r.parent_page_id, r.database_id) {
+            (.None, .None) => .Root
+            (.Some(page), .None) => .Page(core.PageId { uuid: parse_id(page)? })
+            (.None, .Some(database)) => .Database(core.DatabaseId { uuid: parse_id(database)? })
+            (.Some(_), .Some(_)) => fail std.Malformed { at: 0 }
+        }
+        order: core.OrderKey.parse(r.order_key)?
+        title: r.title.clone()
+        icon: r.icon.clone().map() { move text => read_icon(open_json(text)?)? }
+        cover: r.cover.clone().map() { move hash => core.AssetHash.parse(hash)? }
+        font: if named(r.font, FONTS, { x => font_name(x) }) is .Some(font) { font } else { fail std.Malformed { at: 0 } }
+        width: if named(r.width, WIDTHS, { x => width_name(x) }) is .Some(width) { width } else { fail std.Malformed { at: 0 } }
+        created_at: std.time.Timestamp { ns: r.created_at }
+        edited_at: std.time.Timestamp { ns: r.edited_at }
+        deleted_at: r.deleted_at.map() { move ns => std.time.Timestamp { ns } }
+    }
+}
+
+priv fn read_block(r: BlockRow) -> core.Block fails { std.json.Bad, std.Malformed, core.Error } {
+    let attributes = open_json(r.attributes)?
+    core.Block {
+        id: core.BlockId { uuid: parse_id(r.id)? }
+        page: core.PageId { uuid: parse_id(r.page_id)? }
+        parent: r.parent_id.clone().map() { move id => core.BlockId { uuid: parse_id(id)? } }
+        order: core.OrderKey.parse(r.order_key)?
+        kind: read_block_kind(r.kind, attributes)?
+        text: core.RichText { text: r.text.clone(), marks: read_marks(open_json(r.marks)?)? }
+        color: present(attributes.field("color")?)?.map() { move c => read_color(c)? }
+        background: present(attributes.field("background")?)?.map() { move c => read_color(c)? }
+    }
+}
+
+priv fn read_database(r: DatabaseRow) -> core.Database fails { std.json.Bad, std.Malformed } {
+    core.Database {
+        id: core.DatabaseId { uuid: parse_id(r.id)? }
+        page: core.PageId { uuid: parse_id(r.page_id)? }
+        title: r.title.clone()
+        icon: r.icon.clone().map() { move text => read_icon(open_json(text)?)? }
+        deleted_at: r.deleted_at.map() { move ns => std.time.Timestamp { ns } }
+    }
+}
+
+priv fn read_property(r: PropertyRow) -> core.Property fails { std.json.Bad, std.Malformed, core.Error } {
+    core.Property {
+        id: core.PropertyId { uuid: parse_id(r.id)? }
+        database: core.DatabaseId { uuid: parse_id(r.database_id)? }
+        order: core.OrderKey.parse(r.order_key)?
+        name: r.name.clone()
+        kind: read_property_kind(r.kind, open_json(r.config)?)?
+    }
+}
+
+priv fn read_cell_value(r: ValueRow) -> (core.Cell, core.Value) fails { std.json.Bad, std.Malformed } {
+    let cell = core.Cell { row: core.PageId { uuid: parse_id(r.row_id)? }, property: core.PropertyId { uuid: parse_id(r.property_id)? } }
+    let value = read_value(open_json(r.value)?)?
+    // These have their own table.
+    if value is .Relation(_) { fail std.Malformed { at: 0 } }
+    (cell, move value)
+}
+
+priv fn read_relation(r: RelationRow) -> (core.Cell, core.PageId) fails { std.Malformed } {
+    let cell = core.Cell { row: core.PageId { uuid: parse_id(r.source_id)? }, property: core.PropertyId { uuid: parse_id(r.property_id)? } }
+    (cell, core.PageId { uuid: parse_id(r.target_id)? })
+}
+
+priv fn read_view(r: ViewRow) -> core.View fails { std.json.Bad, std.Malformed, core.Error } {
+    let view = core.View {
+        id: core.ViewId { uuid: parse_id(r.id)? }
+        database: core.DatabaseId { uuid: parse_id(r.database_id)? }
+        block: core.BlockId { uuid: parse_id(r.block_id)? }
+        order: core.OrderKey.parse(r.order_key)?
+        name: r.name.clone()
+        kind: if named(r.kind, VIEW_KINDS, { x => view_kind_name(x) }) is .Some(kind) { kind } else { fail std.Malformed { at: 0 } }
+    }
+    read_view_config(mut view, open_json(r.config)?)?
+    view
+}

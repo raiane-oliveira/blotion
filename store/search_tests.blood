@@ -1,0 +1,62 @@
+namespace store
+
+test "search ignores accents and case, takes any text and skips the trash" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        let page = core.Page { id: page_id(0), parent: .Root, order: order(0)?, title: "Ação rápida", created_at: time(1), edited_at: time(1) }
+        let block = core.Block { id: block_id(0), page: page_id(0), order: order(0)?, kind: .Paragraph, text: plain("Coração e C++") }
+        save(w, h.apply(mut w, [
+            .CreatePage(page.clone())
+            .CreatePage(core.Page { id: page_id(1), order: order(1)?, title: "Plain notes", ..page.clone() })
+            .CreateBlock { block: move block, inside: [], at: time(1) }
+        ])?)?
+        for text in ["acao", "ação", "AÇÃO", "aca", "coracao rapida", "c++", "\"acao\""] {
+            assert search(w, text)? == [page_id(0)]
+        }
+        for text in ["", "  ", "acao plain", "acao OR plain", "xyz"] {
+            assert search(w, text)? == []
+        }
+        save(w, h.apply(mut w, [.EditBlock { block: block_id(0), edit: .Text(plain("Pulmão")), at: time(2) }])?)?
+        assert search(w, "coracao")? == [] && search(w, "pulmao")? == [page_id(0)]
+        save(w, h.apply(mut w, [.DeleteBlock { block: block_id(0), at: time(3) }])?)?
+        assert search(w, "pulmao")? == []
+    }
+}
+
+test "a page is found by the texts in its blocks and values, and not by its options" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        save(w, create_sample(mut h, mut w)?)?
+        // The caption of an image, and the title, description and address of a bookmark.
+        for text in ["programacao", "nova", "\"bloco 13\"", "exemplo", "\"um site\"", "example.org"] {
+            assert search(w, text)?.contains(page_id(0))
+        }
+        for text in ["linha 3", "ola", "example.com/site", "ana@example.com", "5555-0100", "apostila", "bia", "recife"] {
+            assert search(w, text)? == [page_id(3)]
+        }
+        for text in ["devops", "livro", "cursos", "propriedade", "2026"] { assert search(w, text)? == [] }
+    }
+}
+
+test "what is in the trash through a page or database above it isn't found, with no write to its rows" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(migrations: migrations()), Durable } {
+        let (w, h) = (core.Workspace.new(), core.History.new())
+        save(w, create_sample(mut h, mut w)?)?
+        // Page 2 is inside page 1, which is in the trash.
+        assert search(w, "programacao")? == [page_id(0)]
+        let steps: Vec<(core.Operation, core.Operation)> = [
+            (.DeleteDatabase { database: database_id(0), at: time(3) }, .RestoreDatabase(database_id(0)))
+            (.DeletePage { page: page_id(0), at: time(3) }, .RestorePage(page_id(0)))
+        ]
+        for (delete, restore) in steps {
+            let before = written()?
+            save(w, h.apply(mut w, [delete.clone()])?)?
+            assert search(w, "linha")? == []
+            save(w, h.apply(mut w, [restore.clone()])?)?
+            assert search(w, "linha")?.len() == 3
+            assert written()? == before + 2
+        }
+        save(w, h.apply(mut w, [.RestorePage(page_id(1))])?)?
+        assert search(w, "programacao")?.len() == 3
+    }
+}
