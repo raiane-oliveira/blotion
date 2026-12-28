@@ -25,7 +25,7 @@ Table (botão no topo):
 - [x] A roda rola as linhas, e o cabeçalho fica fixo
 - [x] Shift + roda rola as colunas, e "Nome" fica congelada
 - [x] A barra inferior arrasta de uma ponta à outra
-- [ ] A roda horizontal do mouse rola as colunas (depende da correção abaixo)
+- [ ] A roda horizontal do mouse rola as colunas: não funciona (veja abaixo)
 
 ## Critérios
 
@@ -40,9 +40,9 @@ Table (botão no topo):
 ## Roda horizontal física
 
 - **Bug:** a roda horizontal do mouse não rola a Table com a `ui` da v0.0.25.
-- **Causa:** `ptr_axis`, em `pkg/ui/linux/wayland_linux.c`, descarta todo eixo que não seja o vertical, e `x11_linux.c` ignora os botões 6 e 7. É a issue anomalyco/blood#687, ainda aberta; a v0.0.26 tem o mesmo código.
-- **Correção:** preencher `HostEvent.a` nesses dois arquivos. O resto do `ui` já converte esse campo em `dx`, e a Table já o usa. O patch da issue, adaptado à v0.0.25, passa nos testes de C do host Linux.
-- **Ainda depende dela:** a roda horizontal, em Wayland e X11, e o gesto horizontal do touchpad. Shift + roda e a barra funcionam com a `ui` oficial.
+- **Causa conhecida:** `ptr_axis`, em `pkg/ui/linux/wayland_linux.c`, descarta todo eixo que não seja o vertical, e `x11_linux.c` ignora os botões 6 e 7. É a issue anomalyco/blood#687, ainda aberta; a v0.0.26 tem o mesmo código.
+- **Patch testado:** preencher `HostEvent.a` nesses dois arquivos, como propõe a issue. Os testes de C do host passam, mas a roda horizontal física continuou sem rolar a Table. A causa restante não foi investigada.
+- **Decisão:** limitação aceita. Shift + roda e a barra inferior rolam as colunas com a `ui` oficial.
 - **Para usar uma `ui` corrigida:** `source: .Git { url, rev, path: "pkg/ui" }`. Todos os pacotes do workspace que dependem de `ui` precisam mudar juntos, assim como os que dividem dependências com ela (`svg` usa `color`). Misturar as fontes falha com `conflicting dependency sources`. `image`, `sql` e `sql.sqlite` podem continuar como `.Blood`.
 
 ## Tempo por quadro
@@ -88,7 +88,7 @@ Os testes de janela usam os mesmos eventos que o host Linux produz, sem passar p
 
 ## Não verificado
 
-- Roda horizontal física com a `ui` corrigida.
+- Se os eventos da roda horizontal física chegam à janela.
 - Touchpad, X11, escala fracionada e outras GPUs.
 - Tabela com alturas de linha variáveis, células editáveis ou ícones.
 
@@ -103,4 +103,4 @@ Os testes de janela usam os mesmos eventos que o host Linux produz, sem passar p
 
 ## Recomendação
 
-Seguir com `pkg/ui` para Board e Table. Incluir a correção da roda horizontal antes da Table definitiva. No app, manter a posição da rolagem no estado, o arraste no contêiner da view e o cálculo do destino em função pura.
+Seguir com `pkg/ui` para Board e Table. A roda horizontal física fica como limitação conhecida. No app, manter a posição da rolagem no estado, o arraste no contêiner da view e o cálculo do destino em função pura.
