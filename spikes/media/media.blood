@@ -1,0 +1,60 @@
+namespace spike.media
+
+pub const MAX_FILE_BYTES: u64 = 20_000_000
+pub const MAX_PIXELS: u64 = 16_000_000
+
+pub const EMOJI: str = "🚀 📜 ⌨️ 👩‍💻 🇧🇷"
+
+@derive(Copy)
+pub enum LoadError { Unreadable, Invalid, TooLarge }
+
+fn caps() -> image.Caps { image.Caps { max_pixels: MAX_PIXELS } }
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES) catch { std.sys.IoError { .. } => fail .Unreadable }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Decodes `bytes` to at most `w` by `h` pixels, keeping the aspect ratio.
+pub fn decode(bytes: [u8], w: u32, h: u32) -> image.Image fails { LoadError } {
+    let text = (try std.text.from_utf8_slice(bytes)).ok() ?? ""
+    if text.trim().starts_with("<") {
+        // The svg package renders what it managed to parse, so a truncated file must be caught here.
+        if !text.trim().ends_with("</svg>") { fail .Invalid }
+        let s = svg.render(bytes, w.to_u64(), h.to_u64()) catch { _ => fail .Invalid }
+        return image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: move s.pixels }
+    }
+    let full = image.decode(bytes, caps()) catch {
+        image.Error.PixelLimit { .. } => fail .TooLarge
+        _ => fail .Invalid
+    }
+    if full.w <= w && full.h <= h { return move full }
+    let scale = std.num.min(w.to_f64() / full.w.to_f64(), h.to_f64() / full.h.to_f64())
+    let tw = std.num.max((full.w.to_f64() * scale).to_u32(), 1)
+    let th = std.num.max((full.h.to_f64() * scale).to_u32(), 1)
+    image.resample(full, tw, th, .Lanczos) catch { _ => fail .Invalid }
+}
+
+/// Twemoji file names join the code points with `-` and drop U+FE0F unless the sequence has U+200D.
+pub fn emoji_file(emoji: str) -> str {
+    let zwj = emoji.contains("\u{200d}")
+    let parts: Vec<str> = []
+    for c in emoji.chars() {
+        if c == 0xfe0f && !zwj { continue }
+        parts.push(hex(c))
+    }
+    "${std.text.join(parts, "-")}.png"
+}
+
+fn hex(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u32 = 28
+    loop {
+        let d = ((c >> shift) & 15).to_u64()
+        if d != 0 || out.len() > 0 || shift == 0 { out.push(digits[d..d + 1]) }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}

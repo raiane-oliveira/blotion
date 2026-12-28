@@ -1,0 +1,96 @@
+namespace spike.media
+
+test "emoji sequences map to Twemoji file names" {
+    let names: Vec<str> = []
+    for e in EMOJI.split(" ") { names.push(emoji_file(e)) }
+    assert names == ["1f680.png", "1f4dc.png", "2328.png", "1f469-200d-1f4bb.png", "1f1e7-1f1f7.png"]
+}
+
+test "PNG, WebP, SVG, GIF and every emoji decode to visible pixels" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = ["icon.png", "icon.webp", "icon.svg", "cover.gif"]
+        for e in EMOJI.split(" ") { files.push("twemoji/${emoji_file(e)}") }
+        for f in files {
+            let img = decode(read("$DIR/$f")?, 64, 64)?
+            assert img.w <= 64 && img.h <= 64
+            assert img.pixels.len() == img.w.to_u64() * img.h.to_u64() * 4
+            let mid = (img.h / 2 * img.w + img.w / 2).to_u64() * 4
+            assert img.pixels[mid + 3] > 0
+        }
+    }
+}
+
+fn outcome(bytes: [u8]) -> Option<LoadError> { (try decode(bytes, 64, 64)).err() }
+
+test "truncated and corrupt files are refused" {
+    provide { std.sys.Host } {
+        for f in ["icon.png", "icon.webp", "icon.svg", "cover.gif"] {
+            let bytes = read("$DIR/$f")?
+            assert outcome(bytes[0..200]) is .Some(.Invalid)
+            assert outcome(bytes[0..10]) is .Some(.Invalid)
+        }
+        assert outcome([]) is .Some(.Invalid)
+        assert outcome(b"not an image") is .Some(.Invalid)
+        assert outcome(b"<svg") is .Some(.Invalid)
+    }
+}
+
+test "a small PNG that declares huge dimensions is refused before decoding" {
+    provide { std.sys.Host } {
+        let huge = image.png_encode(image.Image { w: 4001, h: 4000, pixels: Vec.filled<u8>(4001 * 4000 * 4, 0) })?
+        assert huge.len() < 1_000_000
+        assert outcome(huge) is .Some(.TooLarge)
+    }
+}
+
+test "missing files and files over the byte limit are refused" {
+    provide { std.sys.Host } {
+        assert (try read("$DIR/missing.png")).err() is .Some(.Unreadable)
+        let dir = std.r#test.TempDir.with_prefix("spike-media-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = dir.join("big.png")?
+        std.sys.Fs.write(path, Vec.filled<u8>(MAX_FILE_BYTES + 1, 0))?
+        assert (try read(path)).err() is .Some(.Unreadable)
+    }
+}
+
+test "the GIF plays all its frames, restarts, and a truncated one stops" {
+    provide { std.sys.Host } {
+        let gif = read("$DIR/cover.gif")?
+        let reader = image.gif_open(gif, caps())?
+        let _ = advance(gif, mut reader)
+        let first = reader.frame().pixels.clone()
+        let _ = advance(gif, mut reader)
+        assert reader.frame().pixels != first
+        for _ in 0..23 { assert advance(gif, mut reader) is .Some(_) }
+        assert reader.frame().pixels == first
+
+        let half = gif[0..gif.len() / 2]
+        let cut = image.gif_open(half, caps())?
+        let played: u64 = 0
+        while advance(half, mut cut) is .Some(_) { played += 1 }
+        assert played > 0 && played < 24
+    }
+}
+
+test "a missing image draws the placeholder at the same size, and the GIF timer does not pile up" {
+    let ok = ui.ImageId { raw: 1 }
+    let s = State { icons: [Item { name: "good", image: ok }, Item { name: "bad", image: ui.ImageId.none() }], cover: ok }
+    let w = ui.Scene.open<Msg>(64, 720.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let icons = ui.key("root").child("icons")
+    let good = icons.index(0).child("icon")
+    let bad = icons.index(1).child("icon")
+    assert w.rect_of(good.child("placeholder")) is .None
+    assert w.rect_of(bad.child("placeholder")) is .Some(_)
+    let .Some(a) = w.rect_of(good) else { assert false; return }
+    let .Some(b) = w.rect_of(bad) else { assert false; return }
+    assert a.w == b.w && a.h == b.h
+
+    let toggle = ui.key("root").child("toggle")
+    for _ in 0..3 { w.input_with(mut s, .Activate { id: toggle }, draw, on) }
+    assert s.playing && s.timer
+    let cmds = on(mut s, .NextFrame, ui.Cmds.new<Msg>())
+    assert s.frame == 1 && cmds.len() == 1
+}

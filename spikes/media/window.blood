@@ -1,0 +1,157 @@
+namespace spike.media
+
+const DIR: str = "spikes/media/assets"
+const COVER_W: u32 = 640
+const COVER_H: u32 = 200
+
+@derive(Copy, Eq)
+pub enum Msg { Toggle, NextFrame }
+
+pub struct Item { pub name: str, pub image: ui.ImageId }
+
+pub struct State {
+    pub icons: Vec<Item> = []
+    pub emoji: Vec<ui.ImageId> = []
+    pub cover: ui.ImageId = ui.ImageId.none()
+    pub playing: bool = false
+    pub timer: bool = false
+    pub frame: u64 = 0
+    pub delay_ms: u32 = 100
+}
+
+/// Draws a placeholder when there is no image, so a bad file never leaves an empty space.
+pub fn picture(mut v: ui.View<Msg>, key: str, size: ui.Size, id: ui.ImageId) {
+    if !id.is_none() {
+        v.image(key, size, id)
+        return
+    }
+    let t = ui.Theme.dark()
+    let style = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 6.0 })
+    v.row(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, justify: .Center, style }) { mut v =>
+        v.text("placeholder", "?", ui.StyleId.none())
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let big = v.style(ui.Style { font: ui.Font.sized(32.0, ui.FACE_REGULAR) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        picture(mut v, "cover", ui.Size { w: COVER_W.to_f32(), h: COVER_H.to_f32() }, s.cover)
+        v.button("toggle", if s.playing { "Pausar GIF" } else { "Animar GIF" }, .Toggle)
+        v.row("icons", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            for i in 0..s.icons.len() {
+                v.col_ix(i, ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                    picture(mut v, "icon", ui.Size { w: 48.0, h: 48.0 }, s.icons[i].image)
+                    v.label(s.icons[i].name)
+                }
+            }
+        }
+        v.label("Emoji como texto (v.text):")
+        v.text("emoji-text", EMOJI, big)
+        v.label("Emoji como imagem (Twemoji):")
+        v.row("emoji", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            for i in 0..s.emoji.len() {
+                v.col_ix(i, ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                    picture(mut v, "large", ui.Size { w: 72.0, h: 72.0 }, s.emoji[i])
+                    picture(mut v, "small", ui.Size { w: 20.0, h: 20.0 }, s.emoji[i])
+                }
+            }
+        }
+    }
+}
+
+/// `timer` keeps a quick pause and resume from leaving two timers running.
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Toggle => s.playing = !s.playing
+        .NextFrame => {
+            s.timer = false
+            if s.playing { s.frame += 1 }
+        }
+    }
+    if s.playing && !s.timer {
+        s.timer = true
+        cmds.after(std.time.millis(s.delay_ms.to_i64()), .NextFrame)
+    }
+    move cmds
+}
+
+fn upload(mut sh: ui.Window, path: str, w: u32, h: u32) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+    let loaded = try { decode(read(path)?, w, h)? }
+    let .Some(img) = loaded.ok() else { return ui.ImageId.none() }
+    sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+}
+
+/// Advances to the next frame, back to the first after the last one.
+/// Returns the delay, or `.None` when the file cannot be played further.
+pub fn advance(gif: [u8], mut reader: image.GifReader) -> Option<u32> {
+    for _ in 0..2 {
+        match try image.gif_next(gif, mut reader) {
+            .Ok(.Some(f)) => return .Some(std.num.max(f.delay_ms, 20))
+            .Ok(.None) => {
+                let .Some(again) = (try image.gif_open(gif, caps())).ok() else { return .None }
+                reader = move again
+            }
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+/// Pass `play` to start with the animation on.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let sh = ui.Window.open(720.0, 640.0, "Blotion spike: media", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+
+        let s = State {}
+        for f in ["icon.png", "icon.webp", "icon.svg", "missing.png"] {
+            s.icons.push(Item { name: f.clone(), image: upload(mut sh, "$DIR/$f", 96, 96) })
+        }
+        for e in EMOJI.split(" ") {
+            s.emoji.push(upload(mut sh, "$DIR/twemoji/${emoji_file(e)}", 72, 72))
+        }
+        s.cover = upload(mut sh, "$DIR/cover.gif", COVER_W, COVER_H)
+
+        let gif: Vec<u8> = (try read("$DIR/cover.gif")).ok() ?? []
+        let reader = try image.gif_open(gif, caps())
+        let shown: u64 = 0
+
+        let scene = ui.Scene.new<Msg>(720.0, 640.0)
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "play" {
+            // The button only takes input once it has been drawn.
+            let _ = scene.step_host_with(s, mut sh, draw)
+            scene.input_with(mut s, .Activate { id: ui.key("root").child("toggle") }, draw, on)
+        }
+        let events = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        loop {
+            if s.frame != shown {
+                shown = s.frame
+                reader = match move reader {
+                    .Ok(r) => {
+                        if advance(gif, mut r) is .Some(ms) {
+                            s.delay_ms = ms
+                            let f = r.frame()
+                            s.cover = sh.replace_image(s.cover, f.pixels.view_of(), f.w.to_u64(), f.h.to_u64())
+                        } else {
+                            s.playing = false
+                        }
+                        .Ok(move r)
+                    }
+                    .Err(e) => {
+                        s.playing = false
+                        .Err(e)
+                    }
+                }
+            }
+            let kind = scene.step_host_with(s, mut sh, draw)
+            if !(kind is .Idle) || sh.has_pending_submit() { let _ = sh.present(mut scene, kind, scene.wants_frame()) }
+            let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 16)
+            if !sh.poll_inputs_with(16, mut into, mut scene, mut s, ui.OutlineText {}, draw, on) { break }
+        }
+        0
+    }
+}
