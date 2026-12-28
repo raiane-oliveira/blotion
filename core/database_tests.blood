@@ -79,7 +79,7 @@ test "databases, properties and views are created, edited, reordered and deleted
     assert_applies(mut w, .EditProperty(new_property(31, 3, "K", .Number { format: .Percent, decimals: .Some(1), display: .Number })?))?
     assert w.properties.get(property_id(31))?.order.to_str() == "K"
     assert_applies(mut w, .DeleteProperty(property_id(31)))?
-    assert_applies(mut w, .DeleteDatabase(database_id(3)))?
+    assert_applies(mut w, .RemoveDatabase(database_id(3)))?
 
     assert_applies(mut w, .CreateView(new_view(2, 1, 1, "B")?))?
     assert_applies(mut w, .EditView(View { name: "Quadro", kind: .Board, ..new_view(2, 1, 1, "0V")? }))?
@@ -99,7 +99,7 @@ test "invalid database, property and view operations are refused" {
     assert_refused(mut w, .NotFound, .EditDatabase(base.clone()))
     assert_refused(mut w, .Owner, .EditDatabase(Database { id: database_id(1), page: page_id(11) }))
     assert_refused(mut w, .Text, .EditDatabase(Database { id: database_id(1), page: page_id(1), title: "a\0" }))
-    assert_refused(mut w, .NotFound, .DeleteDatabase(database_id(3)))
+    assert_refused(mut w, .NotFound, .RemoveDatabase(database_id(3)))
 
     let creations: Vec<(Property, Error)> = [
         (new_property(2, 1, "Z", .Text)?, .IdTaken)
@@ -387,7 +387,7 @@ test "each row gets the next number of an Id property" {
     assert_refused(mut w, .PropertyKind, .EditProperty(new_property(30, 1, "a1", .Id { prefix: "N-", next: 1 })?))
 }
 
-test "deleting a database erases its rows, what is inside them and the relations to it" {
+test "removing a database erases its rows, what is inside them and the relations to it" {
     let w = library()?
     w.apply(.CreatePage(new_page(2, .Page(page_id(21)), "A")?))?
     w.apply(.CreateBlock { block: new_block(20, 2, .None, "A", .Toggle)?, inside: [], at: time(3) })?
@@ -396,9 +396,38 @@ test "deleting a database erases its rows, what is inside them and the relations
     w.apply(.CreateBlock { block: new_block(21, 1, .None, "B", .Database { database: database_id(3), full_page: true })?, inside: [], at: time(3) })?
     w.apply(.CreateView(new_view(2, 3, 21, "A")?))?
     w.apply(set(11, 8, .Some(pages([21]))))?
-    assert_applies(mut w, .DeleteDatabase(database_id(2)))?
+    assert_applies(mut w, .RemoveDatabase(database_id(2)))?
     assert w.databases.len() == 1 && w.pages.len() == 4 && w.blocks.len() == 1 && w.views.len() == 1
     assert !w.properties.contains(property_id(8)) && w.values.is_empty()
+}
+
+test "a database in the trash keeps everything, and its rows are in the trash at any depth" {
+    let w = library()?
+    w.apply(set(11, 8, .Some(pages([21]))))?
+    w.apply(.CreatePage(new_page(2, .Page(page_id(11)), "A")?))?
+    w.apply(.CreateDatabase { database: Database { id: database_id(3), page: page_id(2) }, title: new_property(40, 3, "A", .Title)? })?
+    w.apply(.CreatePage(new_page(31, .Database(database_id(3)), "A")?))?
+    let kept = w.clone()
+    assert_applies(mut w, .DeleteDatabase { database: database_id(1), at: time(5) })?
+    for page in [11u64, 2, 31] { assert w.in_trash(page_id(page)) }
+    assert !w.in_trash(page_id(1)) && !w.in_trash(page_id(21))
+
+    let database = w.databases.get(database_id(1))?
+    assert database.deleted_at == .Some(time(5))
+    assert_applies(mut w, .EditDatabase(Database { title: "Notas", ..database.clone() }))?
+    w.apply(.EditDatabase(database.clone()))?
+    assert_refused(mut w, .Trash, .EditDatabase(Database { deleted_at: .None, ..database.clone() }))
+    assert_refused(mut w, .Trash, .EditDatabase(Database { deleted_at: .Some(time(6)), ..database.clone() }))
+    assert_refused(mut w, .Trash, .DeleteDatabase { database: database_id(1), at: time(6) })
+
+    let h = History.new()
+    let changes = h.apply(mut w, [.RestoreDatabase(database_id(1))])?
+    assert changes[0].inverse == .DeleteDatabase { database: database_id(1), at: time(5) }
+    assert changes[0].records == [.Database(database_id(1))]
+    assert w == kept && !w.in_trash(page_id(31))
+    assert_refused(mut w, .Trash, .RestoreDatabase(database_id(1)))
+    assert_refused(mut w, .NotFound, .RestoreDatabase(database_id(9)))
+    assert_refused(mut w, .NotFound, .DeleteDatabase { database: database_id(9), at: time(6) })
 }
 
 test "a database stays when its block or its page is deleted" {

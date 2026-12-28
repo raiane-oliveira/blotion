@@ -28,12 +28,15 @@ pub struct Workspace {
 
 pub fn Workspace.new() -> Workspace { Workspace {} }
 
-/// Whether the page or one of the pages above it was deleted. The page that holds a database is
-/// above its rows.
+/// Whether the page or one of the pages and databases above it was deleted. A database and the page
+/// that holds it are above its rows.
 pub fn Workspace.in_trash(w: Workspace, page: PageId) -> bool {
     let at = Option.Some(page)
     while at is .Some(id) {
-        if w.pages.get_view(id) is .Some(p) && p.deleted_at.is_some() { return true }
+        if w.pages.get_view(id) is .Some(p) {
+            if p.deleted_at.is_some() { return true }
+            if p.parent is .Database(database) && w.databases.get_view(database) is .Some(d) && d.deleted_at.is_some() { return true }
+        }
         at = page_above(w, id)
     }
     false
@@ -198,11 +201,26 @@ pub fn Workspace.apply(mut w: Workspace, move operation: Operation) -> Operation
         .EditDatabase(database) => {
             let .Some(before) = w.databases.get_cloned(database.id) else { fail .NotFound }
             if database.page != before.page { fail .Owner }
+            if database.deleted_at != before.deleted_at { fail .Trash }
             database.check()?
             w.databases.insert(database.id, move database)
             .EditDatabase(move before)
         }
-        .DeleteDatabase(id) => {
+        .DeleteDatabase { database: id, at } => {
+            let .Some(database) = w.databases.get_cloned(id) else { fail .NotFound }
+            if database.deleted_at.is_some() { fail .Trash }
+            database.deleted_at = .Some(at)
+            w.databases.insert(id, move database)
+            .RestoreDatabase(id)
+        }
+        .RestoreDatabase(id) => {
+            let .Some(database) = w.databases.get_cloned(id) else { fail .NotFound }
+            let .Some(at) = database.deleted_at else { fail .Trash }
+            database.deleted_at = .None
+            w.databases.insert(id, move database)
+            .DeleteDatabase { database: id, at }
+        }
+        .RemoveDatabase(id) => {
             if !w.databases.contains(id) { fail .NotFound }
             let gone = Gone {}
             gone.databases.insert(id)

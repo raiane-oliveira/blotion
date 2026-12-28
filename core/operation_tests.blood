@@ -413,6 +413,12 @@ priv fn random_grouping(mut rng: std.rand.Rng, w: Workspace, property: PropertyI
     .Some(Grouping { property, groups: move groups })
 }
 
+/// Most of the time, a view that exists.
+priv fn random_view_id(mut rng: std.rand.Rng, w: Workspace) -> ViewId {
+    if w.views.is_empty() || rng.below(6) == 0 { return view_id(rng.below(5)) }
+    w.views.keys_view()[rng.below(w.views.len())]
+}
+
 priv fn random_view(mut rng: std.rand.Rng, w: Workspace, n: u64) -> View fails { Error } {
     let block = block_id(rng.below(16))
     let database = database_id(rng.below(3))
@@ -450,7 +456,7 @@ priv fn random_operation(mut rng: std.rand.Rng, w: Workspace, at: std.time.Times
     let order = ORDERS[rng.below(8)]
     let property = rng.below(PROPERTIES)
     let database = rng.below(3)
-    match rng.below(40) {
+    match rng.below(50) {
         0 | 1 | 34 | 35 => .CreatePage(Page { created_at: at, edited_at: at, ..new_page(rng.below(PAGES), random_parent(mut rng), order)? })
         2 => .RemovePage(page)
         3 => {
@@ -488,7 +494,10 @@ priv fn random_operation(mut rng: std.rand.Rng, w: Workspace, at: std.time.Times
             }
             .EditBlock { block, edit: move edit, at }
         }
-        12 => .MoveBlock { block, parent: random_above(mut rng), order: OrderKey.parse(order)?, at }
+        12 | 43 | 44 | 45 => {
+            let moved = if w.blocks.is_empty() { block } else { w.blocks.keys_view()[rng.below(w.blocks.len())] }
+            .MoveBlock { block: if rng.below(4) == 0 { block } else { moved }, parent: random_above(mut rng), order: OrderKey.parse(order)?, at }
+        }
         13 => .DeleteBlock { block, at }
         14 | 15 => .CreateDatabase {
             database: Database { id: database_id(database), page }
@@ -498,8 +507,9 @@ priv fn random_operation(mut rng: std.rand.Rng, w: Workspace, at: std.time.Times
             id: database_id(database)
             page: if w.databases.get_view(database_id(database)) is .Some(d) && rng.below(4) > 0 { d.page } else { page }
             title: random_text(mut rng).text
+            deleted_at: if w.databases.get_view(database_id(database)) is .Some(d) { d.deleted_at } else { .None }
         })
-        17 => if rng.below(3) == 0 { .DeleteDatabase(database_id(database)) } else { .DeleteView(view_id(rng.below(5))) }
+        17 => if rng.below(3) == 0 { .RemoveDatabase(database_id(rng.below(4))) } else { .DeleteView(random_view_id(mut rng, w)) }
         18 | 19 | 20 => {
             if rng.below(3) > 0 {
                 return .CreateProperty { property: new_property(property, database, order, random_property_kind(mut rng, w))?, pair: .None }
@@ -528,20 +538,36 @@ priv fn random_operation(mut rng: std.rand.Rng, w: Workspace, at: std.time.Times
         23 => .DeleteProperty(property_id(property))
         24 | 25 | 26 | 27 | 28 | 29 => {
             let cell = Cell { row: page, property: property_id(property) }
-            let two_way = [p.id for p in w.properties.values_view() if p.kind is .Relation { pair: .Some(_), .. }]
-            if !two_way.is_empty() && rng.below(2) == 0 { cell.property = two_way[rng.below(two_way.len())] }
-            // Most of the time, a row and a property of the same database.
-            if w.properties.get_view(cell.property) is .Some(p) && rng.below(8) > 0 {
-                let rows = [r.id for r in w.pages.values_view() if r.parent == .Database(p.database)]
-                if !rows.is_empty() { cell.row = rows[rng.below(rows.len())] }
+            // Most of the time, a row and a writable property of its database, often a two-way relation.
+            if rng.below(8) > 0 {
+                let writable: Vec<Cell> = []
+                let two_way: Vec<Cell> = []
+                for r in w.pages.values_view() {
+                    for p in w.properties.values_view() {
+                        if r.parent != .Database(p.database) || !is_writable(p.kind) { continue }
+                        writable.push(Cell { row: r.id, property: p.id })
+                        if p.kind is .Relation { pair: .Some(_), .. } { two_way.push(Cell { row: r.id, property: p.id }) }
+                    }
+                }
+                if !two_way.is_empty() && rng.below(2) == 0 { writable = move two_way }
+                if !writable.is_empty() { cell = writable[rng.below(writable.len())] }
             }
             .SetValue { cell, value: random_value(mut rng, w, cell.property), at }
         }
-        30 | 31 => .CreateView(random_view(mut rng, w, rng.below(5))?)
-        32 => .DeleteView(view_id(rng.below(5)))
+        36 => .DeleteDatabase { database: database_id(database), at }
+        37 => .RestoreDatabase(database_id(database))
+        // Without a block that shows a database there are no views.
+        46 | 47 => {
+            let shown = if w.databases.is_empty() { database_id(database) } else { w.databases.keys_view()[rng.below(w.databases.len())] }
+            let on = if w.pages.is_empty() { page } else { w.pages.keys_view()[rng.below(w.pages.len())] }
+            let kind: BlockKind = .Database { database: shown, full_page: false }
+            .CreateBlock { block: Block { page: on, ..new_block(rng.below(16), 0, .None, order, move kind)? }, inside: [], at }
+        }
+        30 | 31 | 48 | 49 => .CreateView(random_view(mut rng, w, rng.below(5))?)
+        32 => .DeleteView(random_view_id(mut rng, w))
         _ => {
             let view = random_view(mut rng, w, rng.below(5))?
-            if !w.views.is_empty() && rng.below(6) > 0 { view.id = w.views.keys_view()[rng.below(w.views.len())] }
+            view.id = random_view_id(mut rng, w)
             if w.views.get_view(view.id) is .Some(v) && rng.below(6) > 0 {
                 view.block = v.block
                 view.database = v.database
@@ -565,7 +591,7 @@ priv fn operation_index(operation: Operation) -> u64 {
         .DeleteBlock { .. } => 9
         .CreateDatabase { .. } => 10
         .EditDatabase(_) => 11
-        .DeleteDatabase(_) => 12
+        .RemoveDatabase(_) => 12
         .CreateProperty { .. } => 13
         .EditProperty(_) => 14
         .DeleteProperty(_) => 15
@@ -574,6 +600,8 @@ priv fn operation_index(operation: Operation) -> u64 {
         .EditView(_) => 18
         .DeleteView(_) => 19
         .SetRecords { .. } => 20
+        .DeleteDatabase { .. } => 21
+        .RestoreDatabase(_) => 22
     }
 }
 
@@ -779,8 +807,8 @@ test "random operations undone one by one restore each state, and redone repeat 
     })?
     let h = History.new()
     let states: Vec<Workspace> = [w.clone()]
-    let applied = Vec.filled<u64>(21, 0)
-    let refused = Vec.filled<u64>(21, 0)
+    let applied = Vec.filled<u64>(23, 0)
+    let refused = Vec.filled<u64>(23, 0)
     let inverses: Vec<Operation> = []
     for i in 0..4000 {
         // An inverse out of its time is one more operation that must keep the rules.
@@ -799,7 +827,7 @@ test "random operations undone one by one restore each state, and redone repeat 
             assert w == before
         }
     }
-    for kind in 0..21 { assert applied[kind] > 0 && refused[kind] > 0 }
+    for kind in 0..23 { assert applied[kind] > 0 && refused[kind] > 0 }
 
     let loaded = Workspace.new()
     loaded.apply(.SetRecords { write: all_records(w), erase: [] })?

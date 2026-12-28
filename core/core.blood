@@ -52,7 +52,8 @@ pub enum Error {
     Columns
     /// A `Subpage` block away from the parent of its page, or a second one for the same page.
     Subpage
-    /// Deleting a page that is in the trash, or restoring one that isn't.
+    /// Deleting a page or database that is in the trash, restoring one that isn't, or changing
+    /// `deleted_at` in an `EditDatabase`.
     Trash
     /// Erasing a page that still has blocks, child pages, databases or a `Subpage` block.
     PageInUse

@@ -7,6 +7,7 @@ pub struct Database {
     pub page: PageId
     pub title: str = ""
     pub icon: Option<Icon> = .None
+    pub deleted_at: Option<std.time.Timestamp> = .None
 }
 
 pub fn Database.check(d: Database) fails { Error } {

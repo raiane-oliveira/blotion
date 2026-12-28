@@ -138,10 +138,11 @@ priv fn changed_records(w: Workspace, operation: Operation, inverse: Operation) 
             ids
         }
         .EditDatabase(database) => [.Database(database.id)]
+        .DeleteDatabase { database, .. } | .RestoreDatabase(database) => [.Database(database)]
         .EditProperty(property) => [.Property(property.id)]
         .CreateView(view) | .EditView(view) => [.View(view.id)]
         .DeleteView(view) => [.View(view)]
-        .CreateDatabase { .. } | .DeleteDatabase(_) | .CreateProperty { .. } | .DeleteProperty(_) | .SetRecords { .. } => []
+        .CreateDatabase { .. } | .RemoveDatabase(_) | .CreateProperty { .. } | .DeleteProperty(_) | .SetRecords { .. } => []
     }
 }
 

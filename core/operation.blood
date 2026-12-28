@@ -51,11 +51,15 @@ pub enum Operation {
     DeleteBlock { block: BlockId, at: std.time.Timestamp }
     /// `title` is the `Title` property, which every database has.
     CreateDatabase { database: Database, title: Property }
-    /// Replaces the database with the same id, which stays in its page.
+    /// Replaces the database with the same id, which stays in its page and keeps its `deleted_at`.
     EditDatabase { database: Database }
+    /// Puts the database in the trash. Its rows, properties and views, the blocks that show it and the
+    /// relations to it stay as they are.
+    DeleteDatabase { database: DatabaseId, at: std.time.Timestamp }
+    RestoreDatabase { database: DatabaseId }
     /// Erases the database with its properties, views and rows, everything inside the rows, the
     /// blocks that show the database and the relations to it.
-    DeleteDatabase { database: DatabaseId }
+    RemoveDatabase { database: DatabaseId }
     /// `pair` is the other side of a two-way relation. An `Id` property numbers the rows that exist,
     /// from the oldest to the newest. Views don't show the property until they are edited.
     CreateProperty { property: Property, pair: Option<Property> }
