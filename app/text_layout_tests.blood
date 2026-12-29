@@ -1,0 +1,83 @@
+namespace app
+
+priv const LOOK: Look = Look { face: 0, size: 16.0, color: ui.Color.clear() }
+
+/// Each character is 8 points wide, and each line is 24 points tall.
+priv fn set(parts: Vec<(str, str)>, width: f32) -> (TextLayout, Fonts) needs { ui.WindowHost } {
+    let (l, fonts) = (TextLayout { line_height: 24.0 }, Fonts {})
+    for (source, shown) in parts { if shown.is_empty() { l.push(source, LOOK) } else { l.push_swapped(shown, source.len(), LOOK) } }
+    l.lay_out(width, LOOK, mut fonts)
+    (move l, move fonts)
+}
+
+test "a point gives the nearest position, on any line and next to accents" {
+    provide { ui.WindowHost } {
+        let (l, fonts) = set([("ação e ", ""), ("você", "")], 60.0)
+        assert l.height == 48.0
+        assert l.position_at(-5.0, 2.0, fonts) == 0
+        assert l.position_at(17.0, 2.0, fonts) == "aç".len()
+        assert l.position_at(500.0, 30.0, fonts) == l.len()
+        assert l.position_at(500.0, 500.0, fonts) == l.len()
+        assert l.position_at(1.0, 30.0, fonts) == "ação e ".len()
+    }
+}
+
+test "selected areas cover each line, including the empty ones" {
+    provide { ui.WindowHost } {
+        let (l, fonts) = set([("ab\n\ncd", "")], 400.0)
+        assert l.areas(1, 5, fonts) == [ui.Rect.new(8.0, 0.0, 13.0, 24.0), ui.Rect.new(0.0, 24.0, 5.0, 24.0), ui.Rect.new(0.0, 48.0, 8.0, 24.0)]
+        assert l.areas(2, 2, fonts).is_empty()
+        assert l.position_at(50.0, 30.0, fonts) == 3
+        assert l.text_between(1, 5) == "b\n\nc"
+    }
+}
+
+test "a mention shows a title of any length, and positions stay out of it" {
+    provide { ui.WindowHost } {
+        let (l, fonts) = set([("ver ", ""), ("x", "Um título"), (" aqui", "")], 400.0)
+        assert l.len() == "ver x aqui".len()
+        assert l.position_at(40.0, 2.0, fonts) == 4 && l.position_at(100.0, 2.0, fonts) == 5
+        assert l.text_between(0, l.len()) == "ver Um título aqui" && l.text_between(4, 5) == "Um título" && l.text_between(5, 7) == " a"
+        assert l.areas(4, 5, fonts) == [ui.Rect.new(32.0, 0.0, 72.0, 24.0)]
+    }
+}
+
+test "tabs are shown as spaces and copied as tabs" {
+    provide { ui.WindowHost } {
+        let (l, fonts) = set([("\ta\tb", "")], 400.0)
+        assert l.runs(fonts)[1].x == 32.0
+        assert l.text_between(0, l.len()) == "\ta\tb" && l.text_between(1, 3) == "a\t"
+        assert l.position_at(33.0, 2.0, fonts) == 1
+    }
+}
+
+test "a word wider than the line is broken, and a limit of lines ends in an ellipsis" {
+    provide { ui.WindowHost } {
+        let (l, fonts) = set([("abcdefghijklmnop", "")], 40.0)
+        for run in l.runs(fonts) { assert run.x + run.width <= 40.0 }
+        assert l.height > 24.0
+        l.lay_out(40.0, LOOK, mut fonts, 1)
+        assert l.height == 24.0 && l.runs(fonts)[1].text == "…"
+    }
+}
+
+test "any point gives a position that splits the text in two" (seed: u64) {
+    provide { ui.WindowHost } {
+        let words: Vec<str> = ["ação", "você", "a", "\n", " ", "e\u{301}", "👩‍💻", "palavra", "\t", "fim"]
+        let rng = std.rand.seeded(seed)
+        for _ in 0..30 {
+            let parts: Vec<(str, str)> = []
+            for _ in 0..rng.below(12) { parts.push((words[rng.below(words.len())].clone(), if rng.below(6) == 0 { "Título" } else { "" })) }
+            let (l, fonts) = set(parts, 24.0 + rng.below(200).to_f32())
+            let whole = l.areas(0, l.len(), fonts)
+            assert l.len() == 0 || !whole.is_empty()
+            for y in 0..(l.height / 12.0).to_u64() {
+                for x in 0u64..30 {
+                    let at = l.position_at(x.to_f32() * 8.0, y.to_f32() * 12.0, fonts)
+                    assert at <= l.len()
+                    assert "${l.text_between(0, at)}${l.text_between(at, l.len())}" == l.text_between(0, l.len())
+                }
+            }
+        }
+    }
+}

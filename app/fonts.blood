@@ -1,0 +1,123 @@
+namespace app
+
+priv const SANS_ITALIC: u8 = ui.FACE_USER
+priv const SANS_BOLD_ITALIC: u8 = 17
+priv const SERIF: u8 = 18
+priv const SERIF_BOLD: u8 = 19
+priv const SERIF_ITALIC: u8 = 20
+priv const SERIF_BOLD_ITALIC: u8 = 21
+priv const MONO_BOLD: u8 = 22
+priv const MONO_ITALIC: u8 = 23
+priv const MONO_BOLD_ITALIC: u8 = 24
+
+/// The faces that `ui` doesn't have on Linux: where each goes, its weight, the face that stands in
+/// when none is installed, and the names to look for.
+priv const EXTRA_FACES: [(u8, u64, u8, [str; 3]); 9] = [
+    (SANS_ITALIC, 0, ui.FACE_REGULAR, ["NotoSans-Italic", "DejaVuSans-Oblique", "LiberationSans-Italic"])
+    (SANS_BOLD_ITALIC, 3, ui.FACE_BOLD, ["NotoSans-BoldItalic", "DejaVuSans-BoldOblique", "LiberationSans-BoldItalic"])
+    (SERIF, 0, ui.FACE_REGULAR, ["NotoSerif-Regular", "DejaVuSerif", "LiberationSerif"])
+    (SERIF_BOLD, 3, ui.FACE_BOLD, ["NotoSerif-Bold", "DejaVuSerif-Bold", "LiberationSerif-Bold"])
+    (SERIF_ITALIC, 0, SERIF, ["NotoSerif-Italic", "DejaVuSerif-Italic", "LiberationSerif-Italic"])
+    (SERIF_BOLD_ITALIC, 3, SERIF_BOLD, ["NotoSerif-BoldItalic", "DejaVuSerif-BoldItalic", "LiberationSerif-BoldItalic"])
+    (MONO_BOLD, 3, ui.FACE_MONO, ["NotoSansMono-Bold", "DejaVuSansMono-Bold", "LiberationMono-Bold"])
+    (MONO_ITALIC, 0, ui.FACE_MONO, ["NotoSansMono-Italic", "DejaVuSansMono-Oblique", "LiberationMono-Italic"])
+    (MONO_BOLD_ITALIC, 3, MONO_BOLD, ["NotoSansMono-BoldItalic", "DejaVuSansMono-BoldOblique", "LiberationMono-BoldItalic"])
+]
+
+/// The widths of the characters in the window's fonts. A `RichMeasurer` can't ask the window, so
+/// `learn` reads beforehand each character of a text and each pair of neighbors, which has the kerning.
+pub struct Fonts {
+    /// Without a window, as in tests, every character is half as wide as its size.
+    pub window: u64 = 0
+    /// Which face to use in the place of one that isn't installed.
+    priv missing: Map<u8, u8> = Map.new()
+    priv widths: Map<u64, i64> = Map.new()
+    priv metrics: Map<u64, ui.tokens.RichFontMetrics> = Map.new()
+}
+
+/// The fonts of `window`, after giving it the faces of `EXTRA_FACES`.
+pub fn Fonts.of(window: u64) -> Fonts needs { ui.WindowHost } {
+    let f = Fonts { window }
+    if window == 0 { return f }
+    for (face, weight, fallback, names) in EXTRA_FACES {
+        let found = false
+        for name in names { if !found { found = ui.WindowHost.font(window, face.to_u64(), name, weight) == 1 } }
+        if !found { f.missing.insert(face, f.missing.lookup(fallback) ?? fallback) }
+    }
+    f
+}
+
+pub fn Fonts.face(f: Fonts, font: core.Font, bold: bool, italic: bool) -> u8 {
+    let face = match (font, bold, italic) {
+        (.Sans, false, false) => ui.FACE_REGULAR
+        (.Sans, true, false) => ui.FACE_BOLD
+        (.Sans, false, true) => SANS_ITALIC
+        (.Sans, true, true) => SANS_BOLD_ITALIC
+        (.Serif, false, false) => SERIF
+        (.Serif, true, false) => SERIF_BOLD
+        (.Serif, false, true) => SERIF_ITALIC
+        (.Serif, true, true) => SERIF_BOLD_ITALIC
+        (.Mono, false, false) => ui.FACE_MONO
+        (.Mono, true, false) => MONO_BOLD
+        (.Mono, false, true) => MONO_ITALIC
+        (.Mono, true, true) => MONO_BOLD_ITALIC
+    }
+    f.missing.lookup(face) ?? face
+}
+
+/// `size` is in 1/64 pt and below 64 pt. `before` is 0 for a character alone.
+priv fn width_key(face: u64, size: i64, before: u32, c: u32) -> u64 {
+    face << 54 | (size.to_u64() & 0xfff) << 42 | before.to_u64() << 21 | c.to_u64()
+}
+
+priv fn face_of(style: ui.tokens.TextStyle) -> u64 { if style.font is .App(face) { face.to_u64() } else { 0 } }
+
+pub fn Fonts.learn(mut f: Fonts, text: str, style: ui.tokens.TextStyle) needs { ui.WindowHost } {
+    let (face, size) = (face_of(style), style.size.raw)
+    let points = style.size.to_f32()
+    if !f.metrics.contains(width_key(face, size, 0, 0)) {
+        let found: [f32; 4] = [points * 1.069, points * 0.293, 0.0, points * 0.714]
+        if f.window != 0 { let _ = ui.WindowHost.font_metrics(f.window, points, face, mut found) }
+        let (ascent, descent, leading, cap_height) = (to_pt64(found[0]), to_pt64(found[1]), to_pt64(found[2]), to_pt64(found[3]))
+        f.metrics.insert(width_key(face, size, 0, 0), ui.tokens.RichFontMetrics { ascent, descent, leading, cap_height })
+    }
+    let alone: std.text.Char = 0
+    let before = alone
+    let (before_at, at): (u64, u64) = (0, 0)
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let next = at + d.len
+        for (left, from) in [(alone, at), (before, before_at)] {
+            let key = width_key(face, size, left, d.c)
+            if f.widths.contains(key) { continue }
+            let width = if f.window == 0 { points * (if left == 0 { 0.5 } else { 1.0 }) }
+                else { ui.WindowHost.measure_text(f.window, text[from..next], points, face, "") }
+            f.widths.insert(key, to_pt64(width))
+        }
+        before = d.c
+        before_at = at
+        at = next
+    }
+}
+
+impl ui.tokens.RichMeasurer for Fonts {
+    fn measure_text(f: Fonts, text: view str, style: ui.tokens.TextStyle) -> i64 {
+        let (face, size) = (face_of(style), style.size.raw)
+        let total: i64 = 0
+        let before: std.text.Char = 0
+        for c in text.chars() {
+            total += f.widths.lookup(width_key(face, size, before, c)) ?? 0
+            if before != 0 { total -= f.widths.lookup(width_key(face, size, 0, before)) ?? 0 }
+            before = c
+        }
+        total
+    }
+
+    fn metrics(f: Fonts, style: ui.tokens.TextStyle) -> ui.tokens.RichFontMetrics {
+        f.metrics.lookup(width_key(face_of(style), style.size.raw, 0, 0)) ?? ui.tokens.RichFontMetrics {}
+    }
+}
+
+priv fn to_pt64(points: f32) -> i64 { ui.tokens.Pt64.from_f32(points).raw }
+
+priv fn to_points(raw: i64) -> f32 { ui.tokens.Pt64.from_raw(raw).to_f32() }

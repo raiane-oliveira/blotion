@@ -1,0 +1,220 @@
+namespace app
+
+@derive(Copy)
+pub struct Look {
+    pub face: u8
+    pub size: f32
+    pub color: ui.Color
+    pub behind: Option<ui.Color> = .None
+    pub underline: bool = false
+    pub strike: bool = false
+    /// The link it's part of, as an index that only the caller understands.
+    pub link: Option<u64> = .None
+}
+
+/// Bytes `start..end` of the source, shown as the bytes `shown..shown_end` of another text.
+@derive(Copy)
+priv struct Swap { start: u64, end: u64, shown: u64, shown_end: u64 }
+
+/// A text set in lines. Positions given to and returned by its functions are bytes of the source,
+/// which is the text of the block. What is shown can be different: a mention shows a title.
+pub struct TextLayout {
+    priv doc: ui.tokens.RichDoc = ui.tokens.RichDoc.new()
+    priv out: ui.tokens.RichLayout = ui.tokens.RichLayout.new()
+    priv looks: Vec<Look> = []
+    priv swaps: Vec<Swap> = []
+    priv source_len: u64 = 0
+    pub line_height: f32
+    pub height: f32 = 0.0
+}
+
+/// A piece of a line where all the text looks the same. `y` is the top of the text.
+pub struct Run { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub baseline: f32, pub text: str, pub look: Look }
+
+/// Adds `source` at the end. Tabs are shown as spaces, since fonts have no drawing for them.
+pub fn TextLayout.push(mut l: TextLayout, source: str, look: Look) {
+    let from: u64 = 0
+    while from < source.len() {
+        let tab = source.find_from("\t", from) ?? source.len()
+        if tab > from {
+            l.add(source[from..tab], look)
+            l.source_len += tab - from
+        }
+        if tab < source.len() { l.push_swapped("    ", 1, look) }
+        from = tab + 1
+    }
+}
+
+/// Adds `shown` in the place of the next `source_len` bytes of the source. A position is never
+/// inside it, only before or after.
+pub fn TextLayout.push_swapped(mut l: TextLayout, shown: str, source_len: u64, look: Look) {
+    let (start, at) = (l.source_len, l.doc.text.len())
+    l.add(shown, look)
+    l.source_len += source_len
+    l.swaps.push(Swap { start, end: l.source_len, shown: at, shown_end: l.doc.text.len() })
+}
+
+priv fn TextLayout.add(mut l: TextLayout, text: str, look: Look) {
+    let style = ui.tokens.TextStyle {
+        size: ui.tokens.Pt64.from_f32(look.size), line_height: ui.tokens.Pt64.from_f32(l.line_height), font: .App(look.face)
+    }
+    // The limits of `RichDoc` are 65,536 styles and 4 GiB; what goes past them isn't shown.
+    let .Ok(slot) = l.doc.push_style(style) else { return }
+    l.looks.push(look)
+    let _ = l.doc.push_text(text, slot)
+}
+
+/// Breaks the text in lines of at most `width`. With `max_lines`, the last one ends in an ellipsis
+/// when there is more. `look` is of the empty text.
+pub fn TextLayout.lay_out(mut l: TextLayout, width: f32, look: Look, mut fonts: Fonts, max_lines: u16 = 0) needs { ui.WindowHost } {
+    if l.doc.styles.is_empty() { l.add("", look) }
+    l.doc.styles[0] = ui.tokens.TextStyle { max_lines, overflow: if max_lines > 0 { .EllipsisEnd } else { .Clip }, ..l.doc.styles[0] }
+    for item in l.doc.items {
+        if item is .Text(span) {
+            let start = span.start.to_u64()
+            fonts.learn(l.doc.text[start..start + span.len.to_u64()].clone(), l.doc.styles[span.style_ix.to_u64()])
+        }
+    }
+    if max_lines > 0 { fonts.learn("…", l.doc.styles[0]) }
+    let _ = ui.tokens.layout_rich(l.doc, to_pt64(std.num.max(width, 1.0)), fonts, mut l.out)
+    l.height = std.num.max(to_points(l.out.total_height), l.line_height)
+}
+
+pub fn TextLayout.runs(l: TextLayout, fonts: Fonts) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    for r in l.out.runs {
+        let slot = r.style_ix.to_u64()
+        let m = ui.tokens.RichMeasurer.metrics(fonts, l.doc.styles[slot])
+        let baseline = to_points(l.out.lines[r.line.to_u64()].baseline_y)
+        let start = r.byte_start.to_u64()
+        runs.push(Run {
+            x: to_points(r.x), y: baseline - to_points(m.baseline()), width: to_points(r.width), height: to_points(m.line_height()), baseline
+            text: if r.is_ellipsis { "…" } else { l.doc.text[start..start + r.byte_len.to_u64()].clone() }, look: l.looks[slot]
+        })
+    }
+    runs
+}
+
+/// The position nearest to the point.
+pub fn TextLayout.position_at(l: TextLayout, x: f32, y: f32, fonts: Fonts) -> u64 {
+    let line: u64 = 0
+    for i in 1..l.out.lines.len() { if to_pt64(y) >= l.out.lines[i].y { line = i } }
+    if line >= l.out.lines.len() { return 0 }
+    let target = to_pt64(x)
+    let (start, end) = l.line_range(line)
+    let (best, gap) = (start, std.i64.MAX)
+    let first = l.out.lines[line].run_start.to_u64()
+    for i in first..first + l.out.lines[line].run_len.to_u64() {
+        let r = l.out.runs[i]
+        if r.is_ellipsis || target > r.x + r.width && r.byte_start.to_u64() + r.byte_len.to_u64() < end { continue }
+        let (from, len) = (r.byte_start.to_u64(), r.byte_len.to_u64())
+        let k: u64 = 0
+        loop {
+            let at = r.x + ui.tokens.RichMeasurer.measure_text(fonts, l.doc.text[from..from + k], l.doc.styles[r.style_ix.to_u64()])
+            let away = if at > target { at - target } else { target - at }
+            if away < gap {
+                best = from + k
+                gap = away
+            }
+            if k == len || at > target { break }
+            k = ui.edit_step(l.doc.text, from, len, k, true, .Grapheme)
+        }
+    }
+    for s in l.swaps {
+        if best > s.shown && best < s.shown_end { return if best - s.shown < s.shown_end - best { s.start } else { s.end } }
+    }
+    l.source_of(best)
+}
+
+/// The link drawn at the point.
+pub fn TextLayout.link_at(l: TextLayout, x: f32, y: f32) -> Option<u64> {
+    for r in l.out.runs {
+        let line = l.out.lines[r.line.to_u64()]
+        if to_pt64(x) >= r.x && to_pt64(x) < r.x + r.width && to_pt64(y) >= line.y && to_pt64(y) < line.y + line.height {
+            return l.looks[r.style_ix.to_u64()].link
+        }
+    }
+    .None
+}
+
+/// Where the text from `start` to `end` is, one rectangle for each line. A line that goes on to the
+/// next one has some space after it, so that selected empty lines show.
+pub fn TextLayout.areas(l: TextLayout, start: u64, end: u64, fonts: Fonts) -> Vec<ui.Rect> {
+    let (from, to) = (l.shown_of(start), l.shown_of(end))
+    let areas: Vec<ui.Rect> = []
+    for i in 0..l.out.lines.len() {
+        let line = l.out.lines[i]
+        let (first, last) = l.line_range(i)
+        if from > last || to < first || from >= to { continue }
+        let left = if from <= first { 0.0 } else { l.x_of(i, from, fonts) }
+        let right = if to > last { to_points(line.width) + 5.0 } else { l.x_of(i, to, fonts) }
+        if right > left { areas.push(ui.Rect.new(left, to_points(line.y), right - left, to_points(line.height))) }
+    }
+    areas
+}
+
+/// The text shown from `start` to `end`.
+pub fn TextLayout.text_between(l: TextLayout, start: u64, end: u64) -> str {
+    let shown: str = ""
+    let at = l.shown_of(start)
+    // Tabs are copied as they are in the source.
+    for s in l.swaps {
+        if s.shown < at || s.shown_end > l.shown_of(end) || l.doc.text[s.shown..s.shown_end] != "    " || s.end - s.start != 1 { continue }
+        shown.push(l.doc.text[at..s.shown])
+        shown.push("\t")
+        at = s.shown_end
+    }
+    shown.push(l.doc.text[at..l.shown_of(end)])
+    shown
+}
+
+pub fn TextLayout.len(l: TextLayout) -> u64 { l.source_len }
+
+/// The first and the last byte of the shown text where a position can be in the line.
+priv fn TextLayout.line_range(l: TextLayout, line: u64) -> (u64, u64) {
+    // A line without runs is empty, and comes after the break that ends the one above.
+    let empty: u64 = 0
+    let i = line
+    while l.out.lines[i].run_len == 0 && i > 0 {
+        i -= 1
+        empty += 1
+    }
+    let r = l.out.lines[i]
+    if r.run_len == 0 { return (empty, empty) }
+    let last = l.out.runs[(r.run_start + r.run_len - 1).to_u64()]
+    let end = if last.is_ellipsis { l.doc.text.len() } else { last.byte_start.to_u64() + last.byte_len.to_u64() }
+    if empty > 0 { (end + empty, end + empty) } else { (l.out.runs[r.run_start.to_u64()].byte_start.to_u64(), end) }
+}
+
+priv fn TextLayout.x_of(l: TextLayout, line: u64, shown: u64, fonts: Fonts) -> f32 {
+    let first = l.out.lines[line].run_start.to_u64()
+    let x: i64 = 0
+    for i in first..first + l.out.lines[line].run_len.to_u64() {
+        let r = l.out.runs[i]
+        let start = r.byte_start.to_u64()
+        if r.is_ellipsis || start > shown { break }
+        let end = std.num.min(shown, start + r.byte_len.to_u64())
+        x = r.x + ui.tokens.RichMeasurer.measure_text(fonts, l.doc.text[start..end], l.doc.styles[r.style_ix.to_u64()])
+    }
+    to_points(x)
+}
+
+priv fn TextLayout.shown_of(l: TextLayout, source: u64) -> u64 {
+    let (from, to): (u64, u64) = (0, 0)
+    for s in l.swaps {
+        if source < s.end { return if source <= s.start { to + (source - from) } else { s.shown } }
+        from = s.end
+        to = s.shown_end
+    }
+    std.num.min(to + (source - from), l.doc.text.len())
+}
+
+priv fn TextLayout.source_of(l: TextLayout, shown: u64) -> u64 {
+    let (from, to): (u64, u64) = (0, 0)
+    for s in l.swaps {
+        if shown < s.shown_end { return from + (shown - to) }
+        from = s.end
+        to = s.shown_end
+    }
+    from + (shown - to)
+}

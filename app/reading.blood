@@ -1,0 +1,242 @@
+namespace app
+
+priv const CONTENT_W: f32 = 720.0
+priv const MARGIN: f32 = 48.0
+/// Rows this far outside the window are ready before they show.
+priv const AHEAD: f32 = 240.0
+
+@derive(Copy, Eq, Show)
+pub enum RowKind { Title, Block { block: core.BlockId }, End }
+
+/// Part of the page that is laid out on its own: a block, together with its children when it's drawn
+/// around them.
+pub struct Row {
+    pub kind: RowKind
+    priv nest: Nest
+    priv with_children: bool = false
+    /// An estimate until `ready`.
+    pub height: f32
+    pub ready: bool = false
+    pub layout: RowLayout = RowLayout {}
+}
+
+/// A position in the text of the page. `text` is an index in the `texts` of the row, and `at` is a
+/// byte of the text of its block.
+@derive(Copy, Eq, Ord, Show)
+pub struct Position { pub row: u64, pub text: u64, pub at: u64 }
+
+/// The page on screen, ready to draw. Only the rows near the window are laid out.
+pub struct Reading {
+    pub page: Option<core.PageId> = .None
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub dark: bool = false
+    pub blocks: Blocks = Blocks { palette: Palette.of(false) }
+    pub rows: Vec<Row> = []
+    priv list: ui.VList = ui.VList.from(0, 0, [], [], 0.0, 0.0)
+    /// Where the selection started and where it goes to, in any order.
+    pub selection: Option<(Position, Position)> = .None
+    pub dragging: bool = false
+    /// Where the pointer is while it drags outside the area, which scrolls the page.
+    pub beyond: Option<(f32, f32)> = .None
+}
+
+/// The space for the content and the margin at its left.
+priv fn content_area(page: core.Page, width: f32) -> (f32, f32) {
+    let room = std.num.max(width - 2.0 * MARGIN, 1.0)
+    let content = if page.width == .Full { room } else { std.num.min(room, CONTENT_W) }
+    (content, (width - content) / 2.0)
+}
+
+/// Prepares `page` for an area of this size, keeping what was at the top there. The selection stays
+/// if the content is the same.
+pub fn Reading.show(mut r: Reading, w: core.Workspace, page: core.PageId, width: f32, height: f32, dark: bool, changed: bool, mut fonts: Fonts) needs { ui.WindowHost } {
+    let .Some(p) = w.pages.get_view(page) else {
+        r.page = .None
+        r.rows = []
+        r.selection = .None
+        return
+    }
+    let same_page = r.page == .Some(page)
+    let anchor = r.list.anchor
+    let top: Option<RowKind> = if same_page && anchor.row < r.rows.len() { .Some(r.rows[anchor.row].kind) } else { .None }
+    if !same_page || changed {
+        r.selection = .None
+        r.dragging = false
+        r.beyond = .None
+    }
+    r.page = .Some(page)
+    r.width = width
+    r.height = height
+    r.dark = dark
+    r.blocks = Blocks.of(w, p, Palette.of(dark), std.mem.take(mut r.blocks.open))
+    let (content, left) = content_area(p, width)
+    r.rows = [Row { kind: .Title, nest: Nest { x: left, width: content }, height: 120.0 }]
+    r.add_rows(w, .None, Nest { x: left, width: content })
+    r.rows.push(Row { kind: .End, nest: Nest { width }, height: 96.0, ready: true, layout: RowLayout { height: 96.0 } })
+    let heights = [ui.engine.height_units(row.height) for row in r.rows]
+    r.list = ui.VList.from(r.rows.len(), 0, heights, [false for _ in r.rows], height, AHEAD)
+    if top is .Some(kind) {
+        for i in 0..r.rows.len() {
+            if r.rows[i].kind != kind { continue }
+            // The anchor row is laid out first, so that the scroll isn't cut by its estimate.
+            r.lay_out(i, w, mut fonts)
+            r.list.anchor = ui.Anchor { row: i, within: std.num.min(anchor.within, ui.engine.height_units(r.rows[i].height)) }
+            break
+        }
+    }
+    r.settle(w, mut fonts)
+}
+
+priv fn Reading.add_rows(mut r: Reading, w: core.Workspace, parent: Option<core.BlockId>, nest: Nest) {
+    for id in r.blocks.below(parent) {
+        let .Some(block) = w.blocks.get_view(id) else { continue }
+        let with_children = r.blocks.holds_children(block)
+        r.rows.push(Row { kind: .Block(id), nest, with_children, height: r.blocks.estimate(w, id, nest, with_children) })
+        if !with_children && r.blocks.nest_inside(block, nest) is .Some(inside) { r.add_rows(w, .Some(id), inside) }
+    }
+}
+
+/// Lays out the rows that are near the window. Their heights can bring others near it.
+priv fn Reading.settle(mut r: Reading, w: core.Workspace, mut fonts: Fonts) needs { ui.WindowHost } {
+    loop {
+        let at = r.list.shown()
+        let done = true
+        for i in at.first..at.end {
+            if r.rows[i].ready { continue }
+            r.lay_out(i, w, mut fonts)
+            done = false
+        }
+        if done { return }
+    }
+}
+
+priv fn Reading.lay_out(mut r: Reading, row: u64, w: core.Workspace, mut fonts: Fonts) needs { ui.WindowHost } {
+    if r.rows[row].ready { return }
+    let out = RowLayout {}
+    let nest = r.rows[row].nest
+    match r.rows[row].kind {
+        .Title => if r.page is .Some(id) && w.pages.get_view(id) is .Some(page) {
+            let p = r.blocks.palette
+            let y: f32 = 56.0
+            let missing: Vec<str> = []
+            if page.cover.is_some() { missing.push("Capa") }
+            if page.icon is .Some(icon) { missing.push(if icon is .Native { name, .. } { "Ícone: $name" } else { "Ícone" }) }
+            if !missing.is_empty() { y = place_stand_in(.Image, std.text.join(missing, " · "), p.muted, p, nest.x, y - 24.0, nest.width, mut fonts, mut out) + 16.0 }
+            let look = Look { face: fonts.face(page.font, true, false), size: 40.0, color: p.text }
+            let layout = TextLayout { line_height: 48.0 }
+            layout.push(title_of(page), look)
+            layout.lay_out(nest.width, look, mut fonts)
+            let bottom = y + layout.height
+            out.texts.push(Text { x: nest.x, y, width: nest.width, layout: move layout })
+            out.height = bottom + 12.0
+        }
+        .Block(id) => out.height = r.blocks.place(w, id, nest, 0.0, r.rows[row].with_children, mut fonts, mut out)
+        .End => {}
+    }
+    r.rows[row].height = out.height
+    let _ = r.list.resize(row, out.height)
+    r.rows[row].layout = move out
+    r.rows[row].ready = true
+}
+
+pub fn Reading.scroll(mut r: Reading, by: f32, height: f32, w: core.Workspace, mut fonts: Fonts) needs { ui.WindowHost } {
+    r.set_height(height)
+    let _ = r.list.scroll_by(by)
+    r.settle(w, mut fonts)
+}
+
+pub fn Reading.scroll_to(mut r: Reading, offset: f32, w: core.Workspace, mut fonts: Fonts) needs { ui.WindowHost } {
+    let _ = r.list.scroll_to(ui.engine.units(offset))
+    r.settle(w, mut fonts)
+}
+
+/// The space that the page has, which notices above it make smaller.
+priv fn Reading.set_height(mut r: Reading, height: f32) {
+    r.height = height
+    r.list.view = ui.engine.height_units(height)
+}
+
+pub fn Reading.offset(r: Reading) -> f32 { ui.engine.points(r.list.offset()) }
+
+/// The height of the whole page. It changes a little as rows are laid out.
+pub fn Reading.total_height(r: Reading) -> f32 { ui.engine.points(r.list.rows.total()) }
+
+/// The rows to draw, which are all laid out.
+pub fn Reading.shown(r: Reading) -> ui.ListAt { r.list.shown() }
+
+pub fn Reading.toggle(mut r: Reading, block: core.BlockId, w: core.Workspace, mut fonts: Fonts) needs { ui.WindowHost } {
+    let .Some(page) = r.page else { return }
+    if !r.blocks.open.remove(block) { r.blocks.open.insert(block) }
+    r.show(w, page, r.width, r.height, r.dark, true, mut fonts)
+}
+
+/// The row at `y` of the area, and the distance from its top.
+priv fn Reading.row_at(r: Reading, y: f32) -> (u64, f32) {
+    let offset = r.list.offset() + ui.engine.units(y)
+    let found = r.list.rows.seek(std.num.clamp(offset, 0, r.list.rows.total()))
+    (found.row, ui.engine.points(offset - found.top))
+}
+
+/// The position nearest to a point of the area.
+pub fn Reading.position_at(r: Reading, x: f32, y: f32, fonts: Fonts) -> Position {
+    let (row, inside) = r.row_at(y)
+    let best = Position { row, text: 0, at: 0 }
+    let nearest = std.f32.MAX
+    for i in 0..r.rows[row].layout.texts.len() {
+        let t = r.rows[row].layout.texts[i]
+        // The lines of a text count more than its sides, except between columns.
+        let above = std.num.max(std.num.max(t.y - inside, inside - t.y - t.layout.height), 0.0)
+        let beside = std.num.max(std.num.max(t.x - x, x - t.x - t.width), 0.0)
+        let away = above + beside
+        if away < nearest {
+            nearest = away
+            best = Position { row, text: i, at: t.layout.position_at(x - t.x, inside - t.y, fonts) }
+        }
+    }
+    best
+}
+
+pub fn Reading.link_at(r: Reading, x: f32, y: f32) -> Option<Link> {
+    let (row, inside) = r.row_at(y)
+    for t in r.rows[row].layout.texts {
+        if t.layout.link_at(x - t.x, inside - t.y) is .Some(link) { return .Some(r.rows[row].layout.links[link].clone()) }
+    }
+    .None
+}
+
+/// The selected bytes of a text, when there are any.
+pub fn Reading.selected(r: Reading, row: u64, text: u64) -> Option<(u64, u64)> {
+    let .Some((anchor, head)) = r.selection else { return .None }
+    let (first, last) = if anchor <= head { (anchor, head) } else { (head, anchor) }
+    if row < first.row || row > last.row { return .None }
+    if text >= r.rows[row].layout.texts.len() || (row, text) < (first.row, first.text) || (row, text) > (last.row, last.text) { return .None }
+    let start = if (row, text) == (first.row, first.text) { first.at } else { 0 }
+    let end = if (row, text) == (last.row, last.text) { last.at } else { r.rows[row].layout.texts[text].layout.len() }
+    .Some((start, end))
+}
+
+/// The selected text, with a line for each block.
+pub fn Reading.selected_text(mut r: Reading, w: core.Workspace, mut fonts: Fonts) -> str needs { ui.WindowHost } {
+    let .Some((anchor, head)) = r.selection else { return "" }
+    if anchor == head { return "" }
+    let lines: Vec<str> = []
+    for row in std.num.min(anchor.row, head.row)..std.num.max(anchor.row, head.row) + 1 {
+        // The user may have scrolled past rows without them ever being near the window.
+        r.lay_out(row, w, mut fonts)
+        for i in 0..r.rows[row].layout.texts.len() {
+            if r.selected(row, i) is .Some((start, end)) { lines.push(r.rows[row].layout.texts[i].layout.text_between(start, end)) }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Extends the selection to a point. Outside the area, the page scrolls a step in that direction.
+pub fn Reading.drag_to(mut r: Reading, x: f32, y: f32, w: core.Workspace, mut fonts: Fonts) needs { ui.WindowHost } {
+    if !r.dragging { return }
+    let past = if y < 0.0 { y } else { std.num.max(y - r.height, 0.0) }
+    r.beyond = if past == 0.0 { .None } else { .Some((x, y)) }
+    if past != 0.0 { r.scroll(std.num.clamp(past * 0.3, -40.0, 40.0), r.height, w, mut fonts) }
+    let at = r.position_at(x, std.num.clamp(y, 0.0, r.height), fonts)
+    if r.selection is .Some((anchor, _)) { r.selection = .Some((anchor, at)) }
+}

@@ -1,0 +1,146 @@
+namespace app.demo
+
+/// Puts blocks at the end of a page.
+struct Writer {
+    page: core.PageId
+    at: std.time.Timestamp
+    order: Option<core.OrderKey> = .None
+    operations: Vec<core.Operation> = []
+}
+
+/// A text made of parts, each with its styles.
+priv fn rich(parts: Vec<(str, Vec<core.Style>)>) -> core.RichText {
+    let t = core.RichText {}
+    for (text, styles) in parts {
+        let start = t.text.len()
+        t.text.push(text)
+        for style in styles { t.marks.push(core.Mark { start, end: t.text.len(), style: style.clone() }) }
+    }
+    t
+}
+
+priv fn plain(text: str) -> core.RichText { core.RichText { text: text.clone() } }
+
+priv fn Writer.add(mut w: Writer, parent: Option<core.BlockId>, kind: core.BlockKind, text: core.RichText, color: Option<core.Color> = .None, background: Option<core.Color> = .None) -> core.BlockId needs { std.sys.Clock, std.sys.Random } fails { core.Error, std.os.Errno } {
+    let id = core.BlockId { uuid: std.Uuid.v7()? }
+    let order = core.OrderKey.between(w.order, .None)?
+    w.order = .Some(order.clone())
+    let block = core.Block { id, page: w.page, parent, order, kind: kind.clone(), text: text.clone(), color, background }
+    // A `Columns` is only accepted together with its columns.
+    if kind is .Column(_) {
+        let .Ok(.CreateBlock { block: columns, inside, at }) = try w.operations.pop() else { fail .Columns }
+        let all = [b.clone() for b in inside]
+        all.push(move block)
+        w.operations.push(.CreateBlock { block: columns.clone(), inside: move all, at })
+        return id
+    }
+    w.operations.push(.CreateBlock { block: move block, inside: [], at: w.at })
+    id
+}
+
+priv const COLORS: [(core.Color, str); 10] = [
+    (.Gray, "Cinza"), (.Brown, "Marrom"), (.Orange, "Laranja"), (.Yellow, "Amarelo"), (.Green, "Verde")
+    (.Teal, "Turquesa"), (.Blue, "Azul"), (.Purple, "Roxo"), (.Pink, "Rosa"), (.Red, "Vermelho")
+]
+
+priv const CODE: str = "fn fatorial(n: u64) -> u64 {\n\t// Uma linha comprida, para conferir que ela quebra dentro da caixa e não alarga a página: abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\n\tif n < 2 { return 1 }\n\n\tn * fatorial(n - 1)\n}\nprintln!(\"5! = {}\", fatorial(5));"
+
+/// Every type of block and every style. `other` can be opened, `trashed` is in the trash.
+priv fn everything(page: core.PageId, other: core.PageId, trashed: core.PageId, database: core.DatabaseId, at: std.time.Timestamp) -> Vec<core.Operation> needs { std.sys.Clock, std.sys.Random } fails { core.Error, std.os.Errno } {
+    let w = Writer { page, at }
+    let gone = core.PageId { uuid: std.Uuid.v7()? }
+    let asset = core.AssetHash.parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    w.add(.None, .Paragraph, rich([
+        ("Um parágrafo com ", []), ("negrito", [.Bold]), (", ", []), ("itálico", [.Italic]), (", ", []), ("os dois", [.Bold, .Italic]), (", ", [])
+        ("sublinhado", [.Underline]), (", ", []), ("tachado", [.Strike]), (", ", []), ("código", [.Code]), (", ", []), ("cor", [.Color(.Purple)]), (", ", [])
+        ("fundo", [.Background(.Yellow)]), (" e ", []), ("tudo junto", [.Bold, .Italic, .Underline, .Strike, .Color(.Red), .Background(.Blue)])
+        (". O texto continua até passar da largura da coluna, para mostrar a quebra de linha e a seleção em mais de uma linha.", [])
+    ]))?
+    w.add(.None, .Paragraph, rich([
+        ("Links: ", []), ("site", [.Link("https://example.com/caminho?a=1&b=2")]), (", ", []), ("e-mail", [.Link("mailto:ana@example.com")]), (", ", [])
+        ("telefone", [.Link("tel:+550000000000")]), (" e ", []), ("arquivo, que não abre", [.Link("file:///etc/hostname")]), (".", [])
+    ]))?
+    w.add(.None, .Paragraph, rich([
+        ("Menções: ", []), ("título antigo", [.Mention(other)]), (", ", []), ("rascunho", [.Mention(trashed)]), (" e ", []), ("página perdida", [.Mention(gone)]), (".", [])
+    ]))?
+    w.add(.None, .Heading1, plain("Título 1"))?
+    w.add(.None, .Heading2, plain("Título 2"))?
+    w.add(.None, .Heading3, plain("Título 3"))?
+    let parent: Option<core.BlockId> = .None
+    for text in ["Marcador", "Dentro do primeiro", "Mais dentro"] { parent = .Some(w.add(parent, .Bulleted, plain(text))?) }
+    w.add(.None, .Bulleted, plain("Outro marcador"))?
+    w.add(.None, .Numbered, plain("Primeiro"))?
+    let second = w.add(.None, .Numbered, plain("Segundo"))?
+    w.add(.Some(second), .Numbered, plain("Uma letra"))?
+    let letter = w.add(.Some(second), .Numbered, plain("Outra letra"))?
+    w.add(.Some(letter), .Numbered, plain("Um número romano"))?
+    w.add(.None, .Numbered, plain("Terceiro"))?
+    w.add(.None, .Paragraph, plain("Um parágrafo no meio faz a contagem recomeçar."))?
+    w.add(.None, .Numbered, plain("Primeiro de novo"))?
+    w.add(.None, .Todo(false), plain("Por fazer"))?
+    w.add(.None, .Todo(true), plain("Feito"))?
+    let toggle = w.add(.None, .Toggle, plain("Toggle com conteúdo"))?
+    w.add(.Some(toggle), .Paragraph, plain("Só aparece com o toggle aberto."))?
+    let inner = w.add(.Some(toggle), .Toggle, plain("Outro toggle"))?
+    w.add(.Some(inner), .Todo(false), plain("Bem no fundo"))?
+    w.add(.None, .Toggle, plain("Toggle vazio"))?
+    let quote = w.add(.None, .Quote, plain("Uma citação, com outro bloco dentro."))?
+    w.add(.Some(quote), .Paragraph, rich([("Alguém, em algum lugar", [.Italic])]))?
+    let callout = w.add(.None, .Callout(.Some(.Emoji("💡"))), rich([("Callout", [.Bold]), (" com ícone e uma lista:", [])]))?
+    w.add(.Some(callout), .Bulleted, plain("um"))?
+    w.add(.Some(callout), .Bulleted, plain("dois"))?
+    w.add(.None, .Callout(.None), plain("Callout colorido"), .Some(.Blue), .Some(.Blue))?
+    w.add(.None, .Code("rust"), plain(CODE))?
+    w.add(.None, .Code(""), plain("texto simples, sem linguagem"))?
+    w.add(.None, .Divider, plain(""))?
+    w.add(.None, .Bookmark { url: "https://example.com/artigo", title: "Um artigo de exemplo", description: "A descrição ocupa até duas linhas. Ela é comprida o bastante para passar da primeira, continuar na segunda e então ser cortada com reticências, como as descrições de verdade.", favicon: .None }, plain(""))?
+    w.add(.None, .Bookmark { url: "https://example.com/sem-titulo", title: "", description: "", favicon: .None }, plain(""))?
+    w.add(.None, .PageLink(other), plain(""))?
+    w.add(.None, .PageLink(trashed), plain(""))?
+    w.add(.None, .PageLink(gone), plain(""))?
+    w.add(.None, .Image(asset), plain("A legenda da imagem"))?
+    w.add(.None, .Database { database, full_page: false }, plain(""))?
+    let grids: Vec<Vec<f64>> = [[0.5, 0.5], [0.375, 0.625], [0.25, 0.25, 0.25, 0.25]]
+    for ratios in grids {
+        let columns = w.add(.None, .Columns, plain(""))?
+        let sides: Vec<core.BlockId> = []
+        for ratio in ratios { sides.push(w.add(.Some(columns), .Column(ratio), plain(""))?) }
+        for i in 0..sides.len() {
+            w.add(.Some(sides[i]), .Heading3, plain("${ratios[i] * 100.0}%"), .None, .Some(.Teal))?
+            w.add(.Some(sides[i]), .Paragraph, plain("Texto da coluna ${i + 1}, que quebra dentro dela."))?
+        }
+    }
+    w.add(.None, .Heading2, plain("Cores"))?
+    for (color, name) in COLORS { w.add(.None, .Paragraph, rich([("$name no texto, com ", []), ("negrito", [.Bold]), (" e ", []), ("código", [.Code])]), .Some(color))? }
+    for (color, name) in COLORS { w.add(.None, .Paragraph, plain("$name no fundo"), .None, .Some(color))? }
+    let colored = w.add(.None, .Bulleted, plain("Fundo que inclui os blocos de dentro"), .None, .Some(.Green))?
+    w.add(.Some(colored), .Paragraph, plain("Dentro do fundo verde."))?
+    move w.operations
+}
+
+/// `count` blocks of the most common types.
+priv fn many_blocks(page: core.PageId, count: u64, at: std.time.Timestamp) -> Vec<core.Operation> needs { std.sys.Clock, std.sys.Random } fails { core.Error, std.os.Errno } {
+    let w = Writer { page, at }
+    let sentence = "Cada trecho repete palavras comuns para ocupar algumas linhas e exigir quebra, medição e rolagem."
+    for i in 1..count + 1 {
+        let kind: core.BlockKind = match i % 20 {
+            1 => .Heading2
+            4 | 5 | 6 => .Bulleted
+            8 | 9 | 10 => .Numbered
+            12 | 13 => .Todo(i % 2 == 0)
+            15 => .Quote
+            17 => .Code("python")
+            19 => .Divider
+            _ => .Paragraph
+        }
+        let text = match kind {
+            .Heading2 => plain("Seção ${i / 20 + 1}")
+            .Code(_) => plain("# bloco $i\nfor n in range($i):\n    print(\"linha\", n)")
+            .Divider => plain("")
+            .Paragraph => rich([("Bloco $i. ", [.Bold]), ("$sentence ", []), ("Um link", [.Link("https://example.com/$i")]), (". ", []), ("$sentence ", [.Italic]), ("$sentence", [])])
+            _ => plain("Bloco $i. $sentence")
+        }
+        w.add(.None, kind, text)?
+    }
+    move w.operations
+}

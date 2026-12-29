@@ -1,0 +1,250 @@
+namespace app
+
+priv fn block_id(n: u64) -> core.BlockId { core.BlockId { uuid: std.Uuid.v7_from(n, 0, 1) } }
+
+/// The sample pages with these blocks in the page 1, numbered from 1. Each has its parent, 0 for none.
+priv fn with_blocks(blocks: Vec<(u64, core.BlockKind, core.RichText)>) -> State fails { core.Error } {
+    let s = State {}
+    s.session.apply(sample_operations()?)?
+    s.session.apply([.DeletePage { page: page_id(5), at: time(2) }])?
+    let records: Vec<core.Record> = []
+    let order: Option<core.OrderKey> = .None
+    for i in 0..blocks.len() {
+        let (parent, kind, text) = blocks[i].clone()
+        let key = core.OrderKey.between(order, .None)?
+        order = .Some(key.clone())
+        records.push(.Block(core.Block {
+            id: block_id(i + 1), page: page_id(1), parent: if parent == 0 { .None } else { .Some(block_id(parent)) }, order: move key, kind: move kind, text: move text
+        }))
+    }
+    s.session.apply([.SetRecords { write: move records, erase: [] }])?
+    s.session.pending.clear()
+    s.navigation.open(page_id(1))
+    s
+}
+
+priv fn words(text: str) -> core.RichText { core.RichText { text: text.clone() } }
+
+priv fn marked(text: str, style: core.Style) -> core.RichText {
+    core.RichText { text: text.clone(), marks: [core.Mark { start: 0, end: text.len(), style: style.clone() }] }
+}
+
+/// The row of the block, and where its text is in the area of the page.
+priv fn place_of(s: State, block: u64, text: u64 = 0) -> (u64, f32, f32) {
+    let y = -s.reading.offset()
+    for i in 0..s.reading.rows.len() {
+        let row = s.reading.rows[i]
+        if row.kind == .Block(block_id(block)) { return (i, row.layout.texts[text].x, y + row.layout.texts[text].y) }
+        y += row.height
+    }
+    assert false
+    (0, 0.0, 0.0)
+}
+
+/// What the page says, one line for each text.
+priv fn all_text(mut s: State) -> str needs { ui.WindowHost } {
+    let last = s.reading.rows.len() - 1
+    s.reading.selection = .Some((Position { row: 0, text: 0, at: 0 }, Position { row: last, text: 0, at: 0 }))
+    s.reading.selected_text(s.session.workspace, mut s.fonts)
+}
+
+test "only the rows near the window are laid out, wherever the page is scrolled to" {
+    provide { ui.WindowHost } {
+        let s = with_blocks([(0u64, core.BlockKind.Paragraph, words("Bloco ${i + 1}, com texto para mais de uma linha em uma janela estreita.")) for i in 0u64..1000])?
+        s.show_page(true)
+        let count: u64 = 0
+        for row in s.reading.rows { if row.ready { count += 1 } }
+        assert s.reading.rows.len() == 1002 && count < 60
+        s.reading.scroll_to(1_000_000.0, s.session.workspace, mut s.fonts)
+        assert s.reading.rows[1000].ready && !s.reading.rows[500].ready
+        let bottom = s.reading.total_height() - s.reading.height
+        assert std.f32.abs(s.reading.offset() - bottom) < 0.1
+        // In a narrower window the same block stays at the top.
+        s.reading.scroll_to(9000.0, s.session.workspace, mut s.fonts)
+        let top = s.reading.shown().anchor
+        s.width = 600.0
+        s.show_page(false)
+        assert s.reading.shown().anchor == top
+        count = 0
+        for row in s.reading.rows { if row.ready { count += 1 } }
+        assert count < 60
+    }
+}
+
+test "numbers count the siblings, start again after another block, and change with the depth" {
+    provide { ui.WindowHost } {
+        let s = with_blocks([
+            (0, .Numbered, words("a")), (0, .Numbered, words("b")), (2, .Numbered, words("c")), (2, .Numbered, words("d")), (4, .Numbered, words("e"))
+            (0, .Numbered, words("f")), (0, .Paragraph, words("g")), (0, .Numbered, words("h"))
+        ])?
+        s.show_page(true)
+        let labels: Vec<str> = []
+        for row in s.reading.rows { for l in row.layout.labels { labels.push(l.layout.text_between(0, l.layout.len())) } }
+        assert labels == ["1.", "2.", "a.", "b.", "i.", "3.", "1."]
+        assert number_text(27, 1) == "aa." && number_text(52, 1) == "az." && number_text(1994, 2) == "mcmxciv."
+    }
+}
+
+test "a toggle opens and closes without changing the workspace" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2"), ui.WindowHost } {
+        provide { std.sys.SimFs } {
+            let s = with_blocks([(0, .Toggle, words("fora")), (1, .Paragraph, words("dentro")), (1, .Toggle, words("outro")), (3, .Paragraph, words("fundo")), (0, .Paragraph, words("fim"))])?
+            s.show_page(true)
+            let before = s.session.workspace.clone()
+            assert all_text(mut s) == "Página 1\nfora\nfim"
+            let w = open_scene(s)
+            let (row, _, _) = place_of(s, 1)
+            let rows = ui.key("root").child("app").child("main").child("page").child("rows")
+            send(mut w, mut s, .Activate { id: rows.index(row).child("button").index(0).child("area") })
+            assert all_text(mut s) == "Página 1\nfora\ndentro\noutro\nfim"
+            assert !quits(mut s, .ToggleBlock(block_id(3)))
+            assert all_text(mut s) == "Página 1\nfora\ndentro\noutro\nfundo\nfim"
+            assert !quits(mut s, .ToggleBlock(block_id(1)))
+            assert all_text(mut s) == "Página 1\nfora\nfim"
+            assert s.session.workspace == before && s.session.pending.is_empty()
+        }
+    }
+}
+
+test "columns keep their proportions, and go one below the other when they don't fit" {
+    provide { ui.WindowHost } {
+        let s = with_blocks([(0, .Columns, words("")), (1, .Column(3.0), words("")), (1, .Column(5.0), words("")), (2, .Paragraph, words("esquerda")), (3, .Paragraph, words("direita"))])?
+        s.show_page(true)
+        let texts = s.reading.rows[1].layout.texts
+        assert texts.len() == 2 && texts[0].y == texts[1].y
+        assert std.f32.abs(texts[0].width / texts[1].width - 0.6) < 0.001
+        assert std.f32.abs(texts[1].x + texts[1].width - texts[0].x - 720.0) < 0.01
+        s.width = SIDEBAR_W + 312.0
+        s.show_page(false)
+        let narrow = s.reading.rows[1].layout.texts
+        assert narrow[0].x == narrow[1].x && narrow[1].y >= narrow[0].y + 24.0 && narrow[0].width == 216.0
+    }
+}
+
+test "mentions and links show the current title, and tell when the page can't be opened" {
+    provide { ui.WindowHost } {
+        let gone = core.PageId { uuid: std.Uuid.v7_from(99, 0, 0) }
+        let s = with_blocks([
+            (0, .Paragraph, marked("antigo", .Mention(page_id(2)))), (0, .Paragraph, marked("antigo", .Mention(page_id(5)))), (0, .Paragraph, marked("antigo", .Mention(gone)))
+            (0, .PageLink(page_id(2)), words("")), (0, .PageLink(page_id(5)), words("")), (0, .PageLink(gone), words(""))
+        ])?
+        s.session.apply([.EditPage { page: page_id(2), edit: .Title("Título novo"), at: time(3) }])?
+        s.show_page(true)
+        assert all_text(mut s) == "Página 1\nTítulo novo\nPágina 5 (na lixeira)\nantigo (não encontrada)\nTítulo novo\nPágina 5 (na lixeira)\nPágina (não encontrada)"
+        for (block, opens) in [(1u64, true), (2, false), (3, false)] {
+            let (_, x, y) = place_of(s, block)
+            assert (s.reading.link_at(x + 2.0, y + 2.0) == .Some(.Page(page_id(2)))) == opens
+        }
+        let buttons = [row.layout.buttons.len() for row in s.reading.rows]
+        assert buttons == [0, 0, 0, 0, 1, 0, 0, 0]
+    }
+}
+
+test "the mouse selects across blocks and columns, and a click follows links" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Browser("https://example.com/a?b=1&c=$(d)"), ui.WindowHost } {
+        provide { std.sys.SimFs } {
+            let s = with_blocks([
+                (0, .Paragraph, words("primeiro bloco")), (0, .Divider, words("")), (0, .Columns, words("")), (3, .Column(1.0), words("")), (3, .Column(1.0), words(""))
+                (4, .Paragraph, words("esquerda")), (5, .Paragraph, words("direita")), (0, .Paragraph, marked("página", .Mention(page_id(2))))
+                (0, .Paragraph, marked("site", .Link("https://example.com/a?b=1&c=$(d)"))), (0, .Paragraph, marked("arquivo", .Link("file:///etc/passwd")))
+            ])?
+            s.show_page(true)
+            let w = open_scene(s)
+            let (_, x1, y1) = place_of(s, 1)
+            let (_, x2, y2) = place_of(s, 3, 1)
+            // The mouse speaks in points of the window, and the page starts after the sidebar and the bar.
+            let (dx, dy) = (SIDEBAR_W, TOP_BAR_H + 5.0)
+            send(mut w, mut s, .Down { x: x1 + 8.0 * 9.0 + dx, y: y1 + dy })
+            assert s.reading.dragging
+            send(mut w, mut s, .Move { x: x2 + 8.0 * 3.0 + dx, y: y2 + dy })
+            assert s.reading.selected_text(s.session.workspace, mut s.fonts) == "bloco\nesquerda\ndir"
+            send(mut w, mut s, .Up { x: x2 + 8.0 * 3.0 + dx, y: y2 + dy })
+            assert !s.reading.dragging && s.reading.selection.is_some() && s.navigation.current == .Some(page_id(1))
+            // Without a window there is no clipboard, and the user is told.
+            send(mut w, mut s, .Key { key: .Char('c'), mods: ui.Mods { cmd: true } })
+            assert s.notice.is_some()
+            assert !quits(mut s, .DismissNotice)
+
+            for (block, notice) in [(9u64, false), (10, true)] {
+                let (_, x, y) = place_of(s, block)
+                send(mut w, mut s, .Down { x: x + 10.0 + dx, y: y + dy })
+                send(mut w, mut s, .Up { x: x + 10.0 + dx, y: y + dy })
+                assert s.notice.is_some() == notice && s.reading.selection == .None
+            }
+            assert !quits(mut s, .DismissNotice)
+            let (_, x, y) = place_of(s, 8)
+            send(mut w, mut s, .Down { x: x + 10.0 + dx, y: y + dy })
+            send(mut w, mut s, .Up { x: x + 10.0 + dx, y: y + dy })
+            assert s.navigation.current == .Some(page_id(2)) && s.reading.page == .Some(page_id(2))
+            assert !quits(mut s, .Back)
+            assert s.reading.page == .Some(page_id(1))
+        }
+    }
+}
+
+test "dragging outside the area scrolls the page until the pointer comes back" {
+    provide { ui.WindowHost } {
+        let s = with_blocks([(0u64, core.BlockKind.Paragraph, words("Bloco ${i + 1}")) for i in 0u64..100])?
+        s.show_page(true)
+        let w = s.session.workspace
+        s.reading.dragging = true
+        s.reading.selection = .Some((Position { row: 1, text: 0, at: 0 }, Position { row: 1, text: 0, at: 0 }))
+        s.reading.drag_to(200.0, s.reading.height + 50.0, w, mut s.fonts)
+        assert s.reading.offset() == 15.0 && s.reading.beyond.is_some()
+        s.reading.drag_to(200.0, s.reading.height - 5.0, w, mut s.fonts)
+        assert s.reading.offset() == 15.0 && s.reading.beyond == .None
+        for _ in 0..500 { s.reading.drag_to(200.0, s.reading.height + 500.0, w, mut s.fonts) }
+        let text = s.reading.selected_text(w, mut s.fonts)
+        assert text.starts_with("Bloco 1\nBloco 2\n") && text.contains("Bloco 99\nBloco 100")
+    }
+}
+
+test "the wheel, the keys and the bar scroll the page" {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2"), ui.WindowHost } {
+        provide { std.sys.SimFs } {
+            let s = with_blocks([(0u64, core.BlockKind.Paragraph, words("Bloco ${i + 1}")) for i in 0u64..200])?
+            s.show_page(true)
+            let w = open_scene(s)
+            send(mut w, mut s, .Wheel { x: 600.0, y: 300.0, dy: 90.0 })
+            assert s.reading.offset() == 90.0
+            send(mut w, mut s, .Key { key: .PageDown })
+            assert s.reading.offset() == 90.0 + s.reading.height - 40.0
+            send(mut w, mut s, .Key { key: .Home })
+            assert s.reading.offset() == 0.0
+            let x = 1100.0 - 8.0
+            send(mut w, mut s, .Down { x, y: TOP_BAR_H + 5.0 })
+            send(mut w, mut s, .Move { x, y: TOP_BAR_H + 5.0 + s.reading.height })
+            send(mut w, mut s, .Up { x, y: TOP_BAR_H + 5.0 + s.reading.height })
+            assert s.reading.rows[200].ready && s.reading.offset() > s.reading.total_height() - s.reading.height - 1.0
+            assert s.reading.selection == .None
+        }
+    }
+}
+
+test "every block of the demo is shown, in each theme and in a narrow window" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, ui.WindowHost } {
+        let s = State {}
+        app.demo.fill(mut s.session)?
+        for (theme, width) in [(ThemeChoice.Light, 1100.0f32), (.Dark, 560.0)] {
+            s.theme = theme
+            s.width = width
+            for page in s.session.workspace.pages.values_view() {
+                if page.title != "Todos os blocos" { continue }
+                s.navigation.open(page.id)
+                s.show_page(true)
+                for b in s.session.workspace.blocks.values_view() { if b.page == page.id && b.kind is .Toggle { s.reading.blocks.open.insert(b.id) } }
+                s.show_page(true)
+                let text = all_text(mut s)
+                for b in s.session.workspace.blocks.values_view() {
+                    if b.page == page.id && b.text.marks.is_empty() { assert text.contains(b.text.text) }
+                }
+                for shown in ["Imagem", "Database: Cursos", "Um artigo de exemplo", "https://example.com/artigo"] { assert text.contains(shown) }
+                for row in s.reading.rows {
+                    let l = row.layout
+                    for t in l.texts { for run in t.layout.runs(s.fonts) { assert t.x + run.x + run.width <= s.reading.width - MARGIN + 0.5 && t.y + run.y + run.height <= row.height + 0.5 } }
+                    for shape in l.shapes { assert shape.at.x + shape.at.w <= s.reading.width - MARGIN + 0.5 }
+                }
+            }
+        }
+    }
+}

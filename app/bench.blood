@@ -1,0 +1,114 @@
+/// Measures the page with 1,000 blocks of the demo in a window that isn't shown:
+/// `blood run --release app.bench.main`. With a folder, it also saves pictures of the pages there.
+namespace app.bench
+
+priv const FRAMES: u64 = 300
+
+struct Stage { state: app.State, window: ui.Window, scene: ui.Scene<app.Msg> }
+
+/// Gives the messages to the app and draws a frame. Returns the milliseconds of CPU that took.
+priv fn Stage.frame(mut g: Stage, messages: Vec<app.Msg>) -> f64 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let start = std.perf.now_ns()
+    let cmds = ui.Cmds.new<app.Msg>()
+    for msg in messages { app.update(mut g.state, msg, mut cmds) }
+    g.scene.invalidate()
+    let kind = g.scene.step_host_with(g.state, mut g.window, { s, mut v => app.draw(s, mut v) })
+    let spent = (std.perf.now_ns() - start).to_f64() / 1_000_000.0
+    let _ = g.window.present_offscreen(mut g.scene, kind, false)
+    spent
+}
+
+priv fn report(name: str, times: Vec<f64>) needs { std.sys.Stdio } {
+    let sorted = times.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = sorted.len()
+    std.sys.Stdio.eprintln("$name: mediana ${sorted[n / 2]} ms, p95 ${sorted[n * 95 / 100]} ms, pior ${sorted[n - 1]} ms")
+}
+
+priv fn open_stage(width: f32, height: f32) -> Option<Stage> needs { ui.WindowHost, std.sys.Clock, std.sys.Random } fails { core.Error, std.os.Errno } {
+    let window = ui.Window.open(width, height, "bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+    if !window.is_open() { return .None }
+    let state = app.State { fonts: app.Fonts.of(window.host_handle()), theme: .Light, width, height }
+    app.demo.fill(mut state.session)?
+    state.tree = app.visible_tree(state.session.workspace, Set.new())
+    state.favorites = app.favorite_pages(state.session.workspace)
+    .Some(Stage { state: move state, window: move window, scene: ui.Scene.new<app.Msg>(width, height) })
+}
+
+/// Pictures of each page of the demo about blocks, from top to bottom, in both themes.
+priv fn Stage.take_pictures(mut g: Stage, folder: str, name: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    for (theme, suffix) in [(app.ThemeChoice.Light, "claro"), (.Dark, "escuro")] {
+        g.state.theme = theme
+        for title in ["Todos os blocos", "Com fonte Serif", "Com fonte Mono e largura total", "Mil blocos"] {
+            for page in g.state.session.workspace.pages.values_view() {
+                if page.title != title { continue }
+                let id = page.id
+                g.frame([.OpenPage(id), .ScrollPageTo(0.0), .WindowChanged { focused: false, width: g.state.width + 1.0, height: g.state.height }])
+                g.frame([.WindowChanged { focused: false, width: g.state.width - 1.0, height: g.state.height }])
+                let most = if title == "Todos os blocos" { 6u64 } else { 1 }
+                for i in 0..most {
+                    if i == 1 {
+                        let toggles: Vec<core.BlockId> = []
+                        for b in g.state.session.workspace.blocks.values_view() { if b.page == id && b.kind is .Toggle && !g.state.reading.blocks.open.contains(b.id) { toggles.push(b.id) } }
+                        for t in toggles { g.frame([.ToggleBlock(t)]) }
+                    }
+                    g.frame([.PressPage { x: 150.0, y: 150.0, extend: false, height: g.state.reading.height }, .DragPage { x: 400.0, y: 520.0 }])
+                    g.frame([])
+                    let _ = g.window.screenshot("$folder/$name-$suffix-$title-$i.png")
+                    g.frame([.ScrollPage { by: g.state.reading.height - 60.0, height: g.state.reading.height }])
+                }
+                break
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { core.Error, std.os.Errno } {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let .Some(g) = open_stage(1100.0, 720.0)? else {
+            std.sys.Stdio.eprintln("Não foi possível criar a janela.")
+            return 2
+        }
+        defer g.window.close()
+        if args.len() > 0 {
+            g.take_pictures(args[0], "normal")
+            let .Some(narrow) = open_stage(560.0, 720.0)? else { return 2 }
+            defer narrow.window.close()
+            narrow.take_pictures(args[0], "estreita")
+            return 0
+        }
+        let (short, long): (Option<core.PageId>, Option<core.PageId>) = (.None, .None)
+        for page in g.state.session.workspace.pages.values_view() {
+            if page.title == "Pão de fermentação natural" { short = .Some(page.id) }
+            if page.title == "Mil blocos" { long = .Some(page.id) }
+        }
+        let (.Some(small), .Some(large)) = (short, long) else { return 1 }
+        g.frame([.OpenPage(small)])
+        std.sys.Stdio.eprintln("Primeira abertura: ${g.frame([.OpenPage(large)])} ms")
+        let times: Vec<f64> = []
+        for _ in 0..FRAMES / 10 {
+            g.frame([.OpenPage(small)])
+            times.push(g.frame([.OpenPage(large)]))
+        }
+        report("Abrir de novo", times)
+        times.clear()
+        for _ in 0..FRAMES { times.push(g.frame([])) }
+        report("Redesenhar sem mudança", times)
+        times.clear()
+        let height = g.state.reading.height
+        for _ in 0..FRAMES { times.push(g.frame([.ScrollPage { by: 72.0, height }])) }
+        report("Rolar 72 pontos por linhas novas", times)
+        times.clear()
+        for i in 0..FRAMES { times.push(g.frame([.ScrollPageTo(((i * 7919) % 1000).to_f32() / 1000.0 * g.state.reading.total_height())])) }
+        report("Saltar para um ponto qualquer", times)
+        times.clear()
+        for i in 0..FRAMES { times.push(g.frame([.WindowChanged { focused: false, width: 700.0 + (i % 200).to_f32() * 2.0, height: 720.0 }])) }
+        report("Redimensionar", times)
+        times.clear()
+        g.frame([.PressPage { x: 100.0, y: 100.0, extend: false, height }])
+        for i in 0..FRAMES { times.push(g.frame([.DragPage { x: 100.0 + i.to_f32(), y: 100.0 + i.to_f32() }])) }
+        report("Selecionar arrastando", times)
+        0
+    }
+}

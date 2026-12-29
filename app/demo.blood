@@ -2,7 +2,8 @@
 namespace app.demo
 
 /// Each page, with how deep it is under the one before.
-priv const PAGES: [(u64, str); 17] = [
+priv const PAGES: [(u64, str); 21] = [
+    (0, "Todos os blocos"), (1, "Com fonte Serif"), (1, "Com fonte Mono e largura total"), (0, "Mil blocos")
     (0, "Estudos"), (1, "Programação"), (2, "Algoritmos"), (3, "Ordenação e busca"), (3, "Grafos"), (2, "Redes de computadores")
     (1, "Idiomas"), (2, "Vocabulário de japonês"), (0, "Projetos"), (1, "Horta na varanda"), (1, "Reforma da estante")
     (0, "Receitas"), (1, "Pão de fermentação natural"), (1, "Moqueca de banana-da-terra")
@@ -28,21 +29,7 @@ pub fn main() -> u8 fails { core.Error, std.os.Errno, std.sys.IoError } {
                 return 1
             }
         }
-        let now = std.sys.Clock.wall()
-        // The last page of each depth.
-        let above: Vec<core.PageId> = []
-        let order: Option<core.OrderKey> = .None
-        for (depth, title) in PAGES {
-            let key = core.OrderKey.between(order, .None)?
-            let id = core.PageId { uuid: std.Uuid.v7()? }
-            above.truncate(depth)
-            let parent: core.Parent = if depth == 0 { .Root } else { .Page(above[depth - 1]) }
-            above.push(id)
-            s.apply([.CreatePage(core.Page { id, parent, order: key.clone(), title: title.clone(), created_at: now, edited_at: now })])?
-            if title == "Programação" || title == "Receitas" { s.apply([app.toggle_favorite(s.workspace, id)?])? }
-            if title == "Rascunho na lixeira" { s.apply([.DeletePage { page: id, at: now }])? }
-            order = .Some(key)
-        }
+        fill(mut s)?
         s.save()
         if s.save_error is .Some(e) {
             std.sys.Stdio.eprintln(app.save_error_text(e))
@@ -51,4 +38,37 @@ pub fn main() -> u8 fails { core.Error, std.os.Errno, std.sys.IoError } {
         std.sys.Stdio.eprintln("Criado: ${args[0]}")
         0
     }
+}
+
+/// Adds the pages to an empty database.
+pub fn fill(mut s: app.Session) needs { std.sys.Clock, std.sys.Random } fails { core.Error, std.os.Errno } {
+    let now = std.sys.Clock.wall()
+    // The last page of each depth.
+    let above: Vec<core.PageId> = []
+    let order: Option<core.OrderKey> = .None
+    let ids: Vec<core.PageId> = []
+    for (depth, title) in PAGES {
+        let key = core.OrderKey.between(order, .None)?
+        let id = core.PageId { uuid: std.Uuid.v7()? }
+        ids.push(id)
+        above.truncate(depth)
+        let parent: core.Parent = if depth == 0 { .Root } else { .Page(above[depth - 1]) }
+        above.push(id)
+        s.apply([.CreatePage(core.Page { id, parent, order: key.clone(), title: title.clone(), created_at: now, edited_at: now })])?
+        if title == "Todos os blocos" || title == "Programação" || title == "Receitas" { s.apply([app.toggle_favorite(s.workspace, id)?])? }
+        if title == "Rascunho na lixeira" { s.apply([.DeletePage { page: id, at: now }])? }
+        order = .Some(key)
+    }
+    let (all, serif, mono, many, trashed) = (ids[0], ids[1], ids[2], ids[3], ids[ids.len() - 1])
+    let database = core.DatabaseId { uuid: std.Uuid.v7()? }
+    let name = core.Property { id: core.PropertyId { uuid: std.Uuid.v7()? }, database, order: core.OrderKey.between(.None, .None)?, name: "Nome", kind: .Title }
+    s.apply([
+        .CreateDatabase { database: core.Database { id: database, page: all, title: "Cursos" }, title: name }
+        .EditPage { page: all, edit: .Icon(.Some(.Emoji("🧱"))), at: now }
+        .EditPage { page: serif, edit: .Font(.Serif), at: now }
+        .EditPage { page: mono, edit: .Font(.Mono), at: now }
+        .EditPage { page: mono, edit: .Width(.Full), at: now }
+    ])?
+    for page in [all, serif, mono] { s.apply(everything(page, many, trashed, database, now)?)? }
+    s.apply(many_blocks(many, 1000, now)?)?
 }

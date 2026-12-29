@@ -1,19 +1,95 @@
 namespace app
 
-priv const CONTENT_W: f32 = 720.0
+priv const BAR_W: f32 = 12.0
 
-/// The page that is open, below the top bar. What the page holds goes under its title, in the same
-/// column.
-pub fn draw_page(page: core.Page, p: Palette, mut v: ui.View<Msg>) {
-    let title = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(34.0, ui.FACE_BOLD) })
-    let hint = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
-    v.scroll("page", ui.Box { h: .Fill }) { mut v =>
-        v.row("center", ui.Box { justify: .Center, pad: ui.Insets { left: 48.0, top: 56.0, right: 48.0, bottom: 96.0 } }) { mut v =>
-            v.col("content", ui.Box { max_w: CONTENT_W, gap: 16.0 }) { mut v =>
-                v.text("title", title_of(page), title)
-                v.describe_heading()
-                v.text("hint", "O conteúdo da página ainda não aparece nesta versão.", hint)
+/// The page that is open, below the top bar.
+pub fn draw_page(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let r = s.reading
+    v.stack("page", ui.Box { h: .Fill }) { mut v =>
+        let at = r.shown()
+        v.list("rows", ui.Box { h: .Fill }, at) { mut v => for i in at.first..at.end { draw_row(s, i, p, mut v) } }
+        let (total, room) = (r.total_height(), r.height)
+        if total > room {
+            let thumb_h = std.num.max(room * room / total, 32.0)
+            let travel = room - thumb_h
+            let pad = ui.Insets { left: std.num.max(r.width - BAR_W, 0.0), top: travel * r.offset() / (total - room), right: 0.0, bottom: 0.0 }
+            let style = v.style(ui.Style { bg: .Some(p.border), hover_bg: .Some(p.muted), radius: 4.0 })
+            v.stack("bar", ui.Box { w: .Hug, h: .Hug, pad }) { mut v =>
+                v.rect("thumb", ui.Box { w: .Fixed(BAR_W - 4.0), h: .Fixed(thumb_h), style })
+                v.on_drag { e =>
+                    if e.kind is .Move { .Some(.ScrollPageTo((e.rect.y - TOP_BAR_H + e.dy) / travel * (total - room))) } else { .None }
+                }
             }
         }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.ScrollPage { by: dy, height: e.rect.h })
+            .Down { button: .Left, .. } => .Send(.PressPage { x: e.x, y: e.y, extend: e.mods.shift, height: e.rect.h })
+            .Move => if r.dragging { .Send(.DragPage { x: e.x, y: e.y }) } else { .Pass }
+            .Up { button: .Left } | .Cancel => .Send(.ReleasePage { x: e.x, y: e.y })
+            _ => .Pass
+        }
+    }
+    for (key, by) in [(ui.KeyIn.PageDown, r.height - 40.0), (.PageUp, 40.0 - r.height), (.Down, 40.0), (.Up, -40.0), (.End, r.total_height()), (.Home, -r.total_height())] {
+        v.key(key, ui.Mods {}, .ScrollPage { by, height: r.height })
+    }
+    v.key(.Char('c'), ui.Mods { cmd: true }, .Copy)
+}
+
+priv fn draw_row(s: State, row: u64, p: Palette, mut v: ui.View<Msg>) {
+    let l = s.reading.rows[row].layout
+    v.stack_ix(row, ui.Box { h: .Fixed(l.height) }) { mut v =>
+        for shape in l.shapes {
+            let (border_w, border_color): (f32, ui.Color) = if shape.border is .Some(c) { (1.3, c) } else { (0.0, ui.Color.clear()) }
+            v.paint_rect(ui.PaintRect { at: shape.at, fill: shape.fill, radius: shape.radius, border_w, border_color })
+        }
+        for t in l.labels { draw_text(t, .None, s.fonts, p, mut v) }
+        for i in 0..l.texts.len() { draw_text(l.texts[i], s.reading.selected(row, i), s.fonts, p, mut v) }
+        for i in 0..l.icons.len() {
+            let icon = l.icons[i]
+            v.stack_at("icon", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: icon.x, top: icon.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                for line in strokes_of(icon.drawing) { draw_strokes(line, icon.size, icon.color, mut v) }
+            }
+        }
+        for i in 0..l.buttons.len() {
+            let b = l.buttons[i]
+            let style = v.style(ui.Style { hover_bg: .Some(p.text.with_alpha(0.07)), radius: 4.0 })
+            v.stack_at("button", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: b.at.x, top: std.num.max(b.at.y, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("area", ui.Box { w: .Fixed(b.at.w), h: .Fixed(b.at.h), style }) { mut v =>
+                    v.on_click(b.msg)
+                    v.describe_click_label(b.label)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_text(t: Text, selected: Option<(u64, u64)>, fonts: Fonts, p: Palette, mut v: ui.View<Msg>) {
+    let runs = t.layout.runs(fonts)
+    for run in runs {
+        if run.look.behind is .Some(fill) { v.paint_rect(ui.PaintRect { at: ui.Rect.new(t.x + run.x, t.y + run.y, run.width, run.height), fill, radius: 3.0 }) }
+    }
+    if selected is .Some((start, end)) {
+        for area in t.layout.areas(start, end, fonts) { v.paint_rect(ui.PaintRect { at: area.offset(t.x, t.y), fill: p.selection }) }
+    }
+    for run in runs {
+        let (x, thickness) = (t.x + run.x, std.num.max(run.look.size / 16.0, 1.0))
+        if run.look.underline { v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, t.y + run.baseline + 2.0, run.width, thickness), fill: run.look.color.with_alpha(0.6) }) }
+        // The box is wider than the text because the last letter of an italic leans out of it.
+        v.paint_text(run.text, ui.PaintText { at: ui.Rect.new(x, t.y + run.y, run.width + 4.0, run.height), color: run.look.color, font: ui.Font.sized(run.look.size, run.look.face) })
+        if run.look.strike { v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, t.y + run.baseline - run.look.size * 0.3, run.width, thickness), fill: run.look.color }) }
+    }
+}
+
+/// The lines of a drawing, in a square of 17 points, or 20 for the arrows and 16 for the check.
+priv fn strokes_of(drawing: Drawing) -> Vec<Vec<(f32, f32)>> {
+    match drawing {
+        .Closed => [[(8.0, 5.5), (12.5, 10.0), (8.0, 14.5)]]
+        .Open => [[(5.5, 8.0), (10.0, 12.5), (14.5, 8.0)]]
+        .Check => [[(3.5, 8.5), (6.5, 11.5), (12.5, 4.5)]]
+        .Page => [[(4.5, 2.5), (9.5, 2.5), (12.5, 5.5), (12.5, 13.5), (4.5, 13.5), (4.5, 2.5)]]
+        .Database => [[(2.5, 3.5), (14.5, 3.5), (14.5, 13.5), (2.5, 13.5), (2.5, 3.5)], [(2.5, 7.0), (14.5, 7.0)], [(7.0, 3.5), (7.0, 13.5)]]
+        .Image => [[(2.5, 3.5), (14.5, 3.5), (14.5, 13.5), (2.5, 13.5), (2.5, 3.5)], [(2.5, 12.0), (6.5, 7.5), (9.5, 11.0), (11.5, 9.0), (14.5, 12.0)]]
     }
 }

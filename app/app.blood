@@ -15,16 +15,27 @@ pub enum Msg {
     Redo
     Save
     ChooseTheme { theme: ThemeChoice }
-    WindowChanged { focused: bool }
+    WindowChanged { focused: bool, width: f32, height: f32 }
     DismissNotice
     OpenDatabase
     Close
     KeepOpen
     CloseWithoutSaving
+    /// Opens or closes a toggle.
+    ToggleBlock { block: core.BlockId }
+    OpenBookmark { block: core.BlockId }
+    /// `height` is of the area where the page is.
+    ScrollPage { by: f32, height: f32 }
+    ScrollPageTo { offset: f32 }
+    /// The pointer went down, moved while down, and up, at a point of that area.
+    PressPage { x: f32, y: f32, extend: bool, height: f32 }
+    DragPage { x: f32, y: f32 }
+    ReleasePage { x: f32, y: f32 }
+    Copy
 }
 
 pub struct State {
-    pub session: Session
+    pub session: Session = Session { path: "" }
     /// When there is one, `session` is empty and only the error shows.
     pub open_error: Option<OpenError> = .None
     pub navigation: Navigation = Navigation {}
@@ -37,6 +48,12 @@ pub struct State {
     pub theme: ThemeChoice = .System
     pub system_dark: bool = false
     pub focused: bool = false
+    /// The size of the window.
+    pub width: f32 = 1100.0
+    pub height: f32 = 720.0
+    pub fonts: Fonts = Fonts {}
+    /// The page that is open, as it shows.
+    pub reading: Reading = Reading {}
     pub notice: Option<str> = .None
     /// The user asked to close, and there are changes that can't be saved.
     pub closing: bool = false
@@ -71,7 +88,9 @@ priv fn State.refresh_sidebar(mut s: State) {
     s.favorites = favorite_pages(s.session.workspace)
 }
 
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, ui.WindowHost } {
+    let before = (s.width, s.height, s.is_dark())
+    let changed = false
     match msg {
         .OpenPage(page) => s.navigation.open(page)
         .Back => s.navigation.go_back(s.session.workspace)
@@ -81,14 +100,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.refresh_sidebar()
         }
         .ToggleFavorite(_) | .CreatePage | .Undo | .Redo => {
-            let changed: Option<()> = try change_workspace(mut s, msg)
-            if changed.is_none() {
+            let done: Option<()> = try change_workspace(mut s, msg)
+            if done.is_none() {
                 s.notice = .Some("Não foi possível fazer essa mudança. Nada foi alterado.")
                 return
             }
             if s.navigation.current is .Some(page) && !can_open(s.session.workspace, page) { s.navigation.current = .None }
             s.refresh_sidebar()
             s.session.save()
+            changed = true
         }
         .Save => {
             s.session.save()
@@ -99,15 +119,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             let saved = if s.preferences is .Some(path) { (try write_theme(path, theme)).is_ok() } else { false }
             if !saved { s.notice = .Some("O tema mudou, mas a escolha não pôde ser gravada e vale só até fechar.") }
         }
-        .WindowChanged(focused) => {
+        .WindowChanged { focused, width, height } => {
             // The desktop doesn't tell when its theme changes, so it's read when the user comes back.
             if focused && !s.focused { s.system_dark = system_is_dark() }
             s.focused = focused
+            s.width = width
+            s.height = height
         }
         .DismissNotice => s.notice = .None
         .OpenDatabase => {
             let path = s.session.path.clone()
             s.open_database(path)
+            changed = true
         }
         .Close => {
             s.session.save()
@@ -115,7 +138,56 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .KeepOpen => s.closing = false
         .CloseWithoutSaving => cmds.quit()
+        .ToggleBlock(block) => s.reading.toggle(block, s.session.workspace, mut s.fonts)
+        .OpenBookmark(block) => {
+            if s.session.workspace.blocks.get_view(block) is .Some(b) && b.kind is .Bookmark { url, .. } { s.follow(.Url(url.clone())) }
+        }
+        .ScrollPage { by, height } => s.reading.scroll(by, height, s.session.workspace, mut s.fonts)
+        .ScrollPageTo(offset) => s.reading.scroll_to(offset, s.session.workspace, mut s.fonts)
+        .PressPage { x, y, extend, height } => {
+            s.reading.scroll(0.0, height, s.session.workspace, mut s.fonts)
+            let at = s.reading.position_at(x, y, s.fonts)
+            let anchor = if extend && s.reading.selection is .Some((first, _)) { first } else { at }
+            s.reading.selection = .Some((anchor, at))
+            s.reading.dragging = true
+        }
+        .DragPage { x, y } => s.reading.drag_to(x, y, s.session.workspace, mut s.fonts)
+        .ReleasePage { x, y } => {
+            s.reading.dragging = false
+            s.reading.beyond = .None
+            // A click is a press that selects nothing.
+            if s.reading.selection is .Some((anchor, head)) && anchor == head {
+                s.reading.selection = .None
+                if s.reading.link_at(x, y) is .Some(link) { s.follow(link) }
+            }
+        }
+        .Copy => {
+            let text = s.reading.selected_text(s.session.workspace, mut s.fonts)
+            if !text.is_empty() && ui.WindowHost.clipboard_write(s.fonts.window, text) != 1 { s.notice = .Some("Não foi possível copiar o texto.") }
+        }
     }
+    if changed || s.reading.page != s.navigation.current || before != (s.width, s.height, s.is_dark()) { s.show_page(changed) }
+}
+
+/// Opens where a link goes, if it's safe and still there.
+priv fn State.follow(mut s: State, link: Link) needs { std.sys.Process } {
+    match link {
+        .Page(page) => if can_open(s.session.workspace, page) { s.navigation.open(page) }
+        .Url(url) => {
+            if external_address(url).is_none() { s.notice = .Some("Este link não foi aberto. O Blotion só abre endereços http, https, mailto e tel.") }
+            else if !open_externally(url) { s.notice = .Some("Não foi possível abrir o link: $url") }
+        }
+    }
+}
+
+/// Prepares the page that is open for the size of the window. `changed` tells that its content did.
+pub fn State.show_page(mut s: State, changed: bool) needs { ui.WindowHost } {
+    let .Some(page) = s.navigation.current else {
+        s.reading = Reading {}
+        return
+    }
+    let (width, height) = (std.num.max(s.width - SIDEBAR_W, 1.0), std.num.max(s.height - TOP_BAR_H, 1.0))
+    s.reading.show(s.session.workspace, page, width, height, s.is_dark(), changed, mut s.fonts)
 }
 
 priv fn change_workspace(mut s: State, msg: Msg) needs { std.sys.Clock, std.sys.Random } fails { core.Error, std.os.Errno } {
@@ -145,8 +217,9 @@ priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         theme: if s.is_dark() { .Dark } else { .Light }
     })
     sh.on_close(.Close)
-    sh.on_change { info => .WindowChanged(info.focused) }
+    sh.on_change { info => .WindowChanged { focused: info.focused, width: info.w, height: info.h } }
     if s.session.save_error.is_some() { sh.every("save", std.time.seconds(RETRY_SECONDS), .Save) }
+    if s.reading.beyond is .Some((x, y)) { sh.every("drag", std.time.millis(16), .DragPage { x, y }) }
 }
 
 /// Opens the window on the database given in the command line, or on the user's own.
@@ -176,6 +249,12 @@ pub fn main() -> u8 {
                 if runner.has_open_error(ui.app.MAIN) {
                     std.sys.Stdio.eprintln("Não foi possível abrir a janela.")
                     return 2
+                }
+                let window = runner.window_handle(ui.app.MAIN)
+                if window != s.fonts.window {
+                    s.fonts = Fonts.of(window)
+                    s.show_page(true)
+                    runner.invalidate(ui.app.MAIN)
                 }
             }
         }

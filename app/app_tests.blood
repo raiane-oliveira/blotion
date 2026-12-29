@@ -27,7 +27,7 @@ priv fn open_scene(s: State) -> ui.Scene<Msg> {
 }
 
 /// Gives `input` to the window, and to the app the messages that come from it.
-priv fn send(mut w: ui.Scene<Msg>, mut s: State, input: ui.Input) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv fn send(mut w: ui.Scene<Msg>, mut s: State, input: ui.Input) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, ui.WindowHost } {
     let sent: Vec<Msg> = []
     w.input_with(mut sent, input, { _, mut v => draw(s, mut v) }, { mut sent, move msg, move cmds => sent.push(msg); move cmds })
     for msg in sent { assert !quits(mut s, msg) }
@@ -37,14 +37,14 @@ priv fn send(mut w: ui.Scene<Msg>, mut s: State, input: ui.Input) needs { std.sy
 }
 
 /// Whether the app quits after `msg`.
-priv fn quits(mut s: State, msg: Msg) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv fn quits(mut s: State, msg: Msg) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, ui.WindowHost } {
     let cmds = ui.Cmds.new<Msg>()
     update(mut s, msg, mut cmds)
     cmds.pop() is .Some(.Quit)
 }
 
 test "clicks and shortcuts open pages, expand the tree and change favorites" {
-    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2"), ui.WindowHost } {
         provide { std.sys.SimFs } {
             let s = open_sample()?
             assert s.navigation.current == .Some(page_id(1))
@@ -75,7 +75,7 @@ test "clicks and shortcuts open pages, expand the tree and change favorites" {
 }
 
 test "an empty database offers its first page, and undoing it returns to the start" {
-    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2"), ui.WindowHost } {
         provide { std.sys.SimFs } {
             std.sys.Fs.make_dir_all("/data")?
             let s = State { session: Session { path: DB } }
@@ -91,7 +91,7 @@ test "an empty database offers its first page, and undoing it returns to the sta
 }
 
 test "a database that can't be opened shows only the error, and can be tried again" {
-    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2"), ui.WindowHost } {
         provide { std.sys.SimFs } {
             create_database()?
             std.sys.Fs.rename(DB, "/data/good.db")?
@@ -110,7 +110,7 @@ test "a database that can't be opened shows only the error, and can be tried aga
 }
 
 test "the window doesn't close with unsaved changes unless the user says so" {
-    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2") } {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 2"), ui.WindowHost } {
         provide { std.sys.SimFs } {
             let s = open_sample()?
             std.sys.Fs.rename(DB, "/data/moved.db")?
@@ -137,12 +137,12 @@ test "the window doesn't close with unsaved changes unless the user says so" {
 }
 
 test "the theme follows the desktop until the user chooses one, which is kept" {
-    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 1\n") } {
+    provide { std.sys.Clock.Fixed, bsqlite.TraceDisk, std.sys.Random.Fixed, Desktop("v u 1\n"), ui.WindowHost } {
         provide { std.sys.SimFs } {
             let s = open_sample()?
             let file = s.preferences ?? ""
             assert !s.is_dark() && read_theme(file) == .System
-            assert !quits(mut s, .WindowChanged(true))
+            assert !quits(mut s, .WindowChanged { focused: true, width: 1100.0, height: 720.0 })
             assert s.is_dark()
             for (theme, dark) in [(ThemeChoice.Light, false), (.Dark, true), (.System, true)] {
                 assert !quits(mut s, .ChooseTheme(theme))
@@ -183,6 +183,23 @@ test "text is readable on every background of both themes" {
     for dark in [false, true] {
         let p = Palette.of(dark)
         for background in [p.page, p.sidebar, p.hover, p.selected, p.notice, p.error] { assert contrast(p.text, background) >= 7.0 }
-        for background in [p.page, p.sidebar, p.hover] { assert contrast(p.muted, background) >= 4.5 }
+        for background in [p.page, p.sidebar, p.hover, p.surface, p.selection] { assert contrast(p.muted, background) >= 4.5 }
+        for background in [p.surface, p.selection] { assert contrast(p.text, background) >= 7.0 }
+    }
+}
+
+test "the 10 colors are readable on every background of both themes, and differ from each other" {
+    let colors: Vec<core.Color> = [.Gray, .Brown, .Orange, .Yellow, .Green, .Teal, .Blue, .Purple, .Pink, .Red]
+    for dark in [false, true] {
+        let p = Palette.of(dark)
+        let backgrounds: Vec<ui.Color> = [p.page, p.surface, p.hover, p.selection]
+        for c in colors {
+            assert contrast(p.text, p.tint(c)) >= 7.0 && contrast(p.muted, p.tint(c)) >= 4.5
+            backgrounds.push(p.tint(c))
+        }
+        for i in 0..colors.len() {
+            for background in backgrounds { assert contrast(p.ink(colors[i]), background) >= 4.5 }
+            for j in 0..i { assert p.ink(colors[i]) != p.ink(colors[j]) && p.tint(colors[i]) != p.tint(colors[j]) }
+        }
     }
 }
