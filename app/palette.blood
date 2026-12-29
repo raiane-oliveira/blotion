@@ -1,5 +1,6 @@
 namespace app
 
+@derive(Copy)
 pub struct Palette {
     pub page: ui.Color
     pub sidebar: ui.Color
@@ -11,20 +12,62 @@ pub struct Palette {
     /// Behind a notice, and behind an error.
     pub notice: ui.Color
     pub error: ui.Color
+    /// Behind code, callouts and what stands in for content that isn't shown.
+    pub surface: ui.Color
+    pub selection: ui.Color
+    /// A checked to-do.
+    pub accent: ui.Color
+    priv dark: bool
 }
 
 pub fn Palette.of(dark: bool) -> Palette {
     if dark {
         Palette {
             page: rgb(0x191919), sidebar: rgb(0x202020), hover: rgb(0x2b2b2b), selected: rgb(0x333333), border: rgb(0x373737)
-            text: rgb(0xe3e2e0), muted: rgb(0xa5a4a0), notice: rgb(0x39301d), error: rgb(0x472a29)
+            text: rgb(0xe3e2e0), muted: rgb(0xa8a7a3), notice: rgb(0x39301d), error: rgb(0x472a29)
+            surface: rgb(0x252525), selection: rgb(0x203b54), accent: rgb(0x2383e2), dark
         }
     } else {
         Palette {
             page: rgb(0xffffff), sidebar: rgb(0xf7f7f5), hover: rgb(0xededeb), selected: rgb(0xe4e4e1), border: rgb(0xdfdfdc)
             text: rgb(0x37352f), muted: rgb(0x64635e), notice: rgb(0xfbf3db), error: rgb(0xfdebec)
+            surface: rgb(0xf7f6f3), selection: rgb(0xcde4f5), accent: rgb(0x2383e2), dark
         }
     }
+}
+
+/// The color of a text.
+pub fn Palette.ink(p: Palette, color: core.Color) -> ui.Color {
+    let (light, dark): (u32, u32) = match color {
+        .Gray => (0x636260, 0xa7a7a7)
+        .Brown => (0x845945, 0xc89e8c)
+        .Orange => (0x985009, 0xd49b72)
+        .Yellow => (0x805c1e, 0xce9f56)
+        .Green => (0x396e51, 0x70b58d)
+        .Teal => (0x226e68, 0x54b6ae)
+        .Blue => (0x2a698d, 0x61afdc)
+        .Purple => (0x7c509c, 0xbc97e1)
+        .Pink => (0xa63a73, 0xe08db8)
+        .Red => (0xb9302b, 0xea8e8d)
+    }
+    rgb(if p.dark { dark } else { light })
+}
+
+/// The color behind a text or a block.
+pub fn Palette.tint(p: Palette, color: core.Color) -> ui.Color {
+    let (light, dark): (u32, u32) = match color {
+        .Gray => (0xf1f1ef, 0x2f2f2f)
+        .Brown => (0xf4eeee, 0x432f27)
+        .Orange => (0xfbecdd, 0x4d3322)
+        .Yellow => (0xfbf3db, 0x483a22)
+        .Green => (0xedf3ec, 0x243d30)
+        .Teal => (0xe4f3f1, 0x1c3c3a)
+        .Blue => (0xe7f3f8, 0x17384a)
+        .Purple => (0xf4f0f7, 0x3a2c47)
+        .Pink => (0xfaf1f5, 0x472a38)
+        .Red => (0xfdebec, 0x4b2b28)
+    }
+    rgb(if p.dark { dark } else { light })
 }
 
 priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }

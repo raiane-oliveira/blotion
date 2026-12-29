@@ -1,0 +1,32 @@
+namespace app
+
+/// A desktop where the only thing that works is opening `url`, given whole and as one argument.
+priv layer Browser(url: str): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let right = cmd.program == "gio" && cmd.args == ["open", url.clone()]
+        std.sys.Output { status: .Code(if right { 0 } else { 1 }), stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "only web, e-mail and phone addresses are opened" {
+    for url in ["http://example.com", "HTTPS://example.com/a?b=1", "mailto:ana@example.com", "tel:+5500", " https://example.com "] {
+        assert external_address(url) == .Some(url.trim())
+    }
+    for url in ["", "example.com", "https:", "https://", "mailto:", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "ftp://example.com", "--help", "-x:https://a", "https://a b", "https://a\nb", "java\tscript:x"] {
+        assert external_address(url) == .None
+    }
+}
+
+test "an address goes to the desktop as it is, and what isn't safe never does" {
+    provide { Browser("https://example.com/;ls $(x)") } { assert !open_externally("https://example.com/;ls $(x)") }
+    provide { Browser("https://example.com/;ls&$(x)`y`") } {
+        assert open_externally("https://example.com/;ls&$(x)`y`")
+        assert !open_externally("https://example.com/other")
+    }
+    provide { Browser("file:///etc/passwd") } { assert !open_externally("file:///etc/passwd") }
+}

@@ -1,6 +1,8 @@
 namespace app
 
 priv const SIDEBAR_W: f32 = 248.0
+/// The height of the bar above the page.
+priv const TOP_BAR_H: f32 = 44.0
 priv const ROW_H: f32 = 28.0
 priv const INDENT: f32 = 14.0
 /// Deeper pages are drawn at this depth, so that their titles still fit.
@@ -20,8 +22,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("main", ui.Box { h: .Fill }) { mut v =>
                 draw_top_bar(s, p, mut v)
                 draw_banners(s, p, mut v)
-                if s.navigation.current is .Some(id) && s.session.workspace.pages.get_view(id) is .Some(page) {
-                    draw_page(page, p, mut v)
+                if s.navigation.current.is_some() {
+                    // On the first frame the fonts aren't known yet, and the page isn't ready.
+                    if s.reading.page == s.navigation.current { draw_page(s, p, mut v) }
                 } else if s.tree.is_empty() {
                     let body = "Crie uma página para começar. Se não era isso que você esperava, confira se este é o banco certo."
                     draw_message("Nenhuma página por aqui", body, .Some(s.session.path.clone()), .Some(("Criar página", Msg.CreatePage)), p, mut v)
@@ -33,8 +36,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         draw_closing(s, p, mut v)
         v.key(.Left, ui.Mods { opt: true }, .Back)
         v.key(.Right, ui.Mods { opt: true }, .Forward)
-        v.key(.Char('z'), ui.Mods { ctrl: true }, .Undo)
-        v.key(.Char('z'), ui.Mods { ctrl: true, shift: true }, .Redo)
+        // On Linux, `ui` gives Ctrl as `cmd`.
+        v.key(.Char('z'), ui.Mods { cmd: true }, .Undo)
+        v.key(.Char('z'), ui.Mods { cmd: true, shift: true }, .Redo)
     }
 }
 
@@ -106,7 +110,7 @@ priv fn draw_top_bar(s: State, p: Palette, mut v: ui.View<Msg>) {
     let w = s.session.workspace
     let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
     let muted = v.style(ui.Style { color: .Some(p.muted), font })
-    v.row("top", ui.Box { h: .Fixed(44.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+    v.row("top", ui.Box { h: .Fixed(TOP_BAR_H), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         draw_arrow_button("back", "Voltar", 12.0, 16.0, s.navigation.can_go_back(w), .Back, p, mut v)
         draw_arrow_button("forward", "Avançar", 16.0, 12.0, s.navigation.can_go_forward(w), .Forward, p, mut v)
         let .Some(id) = s.navigation.current else { return }

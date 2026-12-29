@@ -1,0 +1,29 @@
+namespace app
+
+/// The address, if it can be given to the desktop to open. Others, such as `file` and `javascript`,
+/// would act on this computer.
+pub fn external_address(url: str) -> Option<str> {
+    let address = url.trim()
+    for c in address.chars() { if c <= 0x20 || c == 0x7f { return .None } }
+    let colon = address.find(":") catch { NotFound { .. } => return .None }
+    let rest = address[colon + 1..]
+    let opens = match std.text.ascii_lower_str(address[..colon].clone()) {
+        "http" | "https" => rest.starts_with("//") && rest.len() > 2
+        "mailto" | "tel" => !rest.is_empty()
+        _ => false
+    }
+    if opens { .Some(address) } else { .None }
+}
+
+/// Gives the address to the program the user chose for it. Returns whether that worked.
+pub fn open_externally(url: str) -> bool needs { std.sys.Process } {
+    let .Some(address) = external_address(url) else { return false }
+    let command = std.sys.command("gio")
+    command.args = ["open", address]
+    // The browser inherits these, and with a pipe the app would wait until it closes.
+    command.stdout = .Null
+    command.stderr = .Null
+    command.timeout_ns = 5_000_000_000
+    let done: Option<std.sys.Output> = try std.sys.Process.run(command)
+    done.is_some()
+}

@@ -1,0 +1,496 @@
+namespace app
+
+priv const INDENT_W: f32 = 26.0
+priv const COLUMN_GAP: f32 = 32.0
+/// Columns that would be narrower than this go one below the other.
+priv const COLUMN_MIN_W: f32 = 120.0
+priv const TINT_PAD: f32 = 8.0
+priv const CALLOUT_PAD: f32 = 16.0
+priv const CODE_PAD: f32 = 16.0
+
+@derive(Copy, Eq, Show)
+pub enum Drawing { Closed, Open, Check, Page, Database, Image }
+
+@derive(Copy)
+pub struct Shape { pub at: ui.Rect, pub fill: ui.Color, pub radius: f32 = 0.0, pub border: Option<ui.Color> = .None }
+
+pub struct Text { pub x: f32, pub y: f32, pub width: f32, pub layout: TextLayout }
+
+@derive(Copy)
+pub struct Icon { pub x: f32, pub y: f32, pub size: f32, pub drawing: Drawing, pub color: ui.Color }
+
+pub struct Button { pub at: ui.Rect, pub label: str, pub msg: Msg }
+
+@derive(Eq, Show)
+pub enum Link { Page { page: core.PageId }, Url { url: str } }
+
+/// Where everything in a row goes, from the row's top left corner.
+pub struct RowLayout {
+    pub height: f32 = 0.0
+    pub shapes: Vec<Shape> = []
+    /// What can be selected, in reading order.
+    pub texts: Vec<Text> = []
+    /// Numbers of lists and names that aren't part of the content.
+    pub labels: Vec<Text> = []
+    pub icons: Vec<Icon> = []
+    pub buttons: Vec<Button> = []
+    /// Where the `link` of each `Look` goes.
+    pub links: Vec<Link> = []
+}
+
+/// What a block gets from those it's inside.
+@derive(Copy)
+pub struct Nest {
+    pub x: f32 = 0.0
+    pub width: f32
+    pub ink: Option<core.Color> = .None
+    /// How many lists of the same type it's inside.
+    pub bullets: u64 = 0
+    pub numbers: u64 = 0
+}
+
+/// The size of the text of a block and the space around it, in points.
+@derive(Copy)
+priv struct Metrics { size: f32 = 16.0, line: f32 = 24.0, bold: bool = false, top: f32 = 4.0, bottom: f32 = 4.0 }
+
+priv fn metrics_of(kind: core.BlockKind) -> Metrics {
+    match kind {
+        .Heading1 => Metrics { size: 30.0, line: 39.0, bold: true, top: 30.0 }
+        .Heading2 => Metrics { size: 24.0, line: 31.0, bold: true, top: 24.0 }
+        .Heading3 => Metrics { size: 20.0, line: 26.0, bold: true, top: 16.0 }
+        .Code(_) => Metrics { size: 14.0, line: 21.0, top: 6.0, bottom: 6.0 }
+        .Image(_) => Metrics { size: 14.0, line: 20.0 }
+        .Columns | .Column(_) => Metrics { top: 0.0, bottom: 0.0 }
+        _ => Metrics {}
+    }
+}
+
+/// The blocks of a page and how to lay them out. A change to the page needs a new one.
+pub struct Blocks {
+    pub font: core.Font = .Sans
+    pub palette: Palette
+    pub children: Map<Option<core.BlockId>, Vec<core.BlockId>> = Map.new()
+    /// The toggles that are open. This is only for reading, and isn't saved.
+    pub open: Set<core.BlockId> = Set.new()
+}
+
+pub fn Blocks.of(w: core.Workspace, page: core.Page, palette: Palette, move open: Set<core.BlockId>) -> Blocks {
+    let found: Map<Option<core.BlockId>, Vec<(core.OrderKey, core.BlockId)>> = Map.new()
+    for b in w.blocks.values_view() { if b.page == page.id { found.push_entry(b.parent, (b.order.clone(), b.id)) } }
+    let blocks = Blocks { font: page.font, palette, open: move open }
+    for parent in found.keys_view() {
+        let siblings = found.lookup(parent) ?? []
+        siblings.sort()
+        blocks.children.insert(parent, [s.1 for s in siblings])
+    }
+    blocks
+}
+
+/// The blocks right inside `parent`, or inside the page.
+pub fn Blocks.below(b: Blocks, parent: Option<core.BlockId>) -> Vec<core.BlockId> { b.children.lookup(parent) ?? [] }
+
+/// Whether the block is drawn around its children, which then can't be in rows of their own.
+pub fn Blocks.holds_children(b: Blocks, block: core.Block) -> bool {
+    b.children.contains(.Some(block.id)) && (block.background.is_some() || block.kind is .Columns | .Callout(_) | .Quote)
+}
+
+priv fn callout_indent(icon: Option<core.Icon>) -> f32 { if icon.is_some() { CALLOUT_PAD + INDENT_W + 6.0 } else { CALLOUT_PAD } }
+
+/// What the children of the block get, or `.None` if they are hidden.
+pub fn Blocks.nest_inside(b: Blocks, block: core.Block, nest: Nest) -> Option<Nest> {
+    if block.kind is .Toggle && !b.open.contains(block.id) { return .None }
+    let left = if block.background.is_some() { TINT_PAD } else { 0.0 }
+    let right = left
+    match block.kind {
+        .Column(_) => {}
+        .Quote => left += 17.0
+        .Callout(icon) => {
+            left = callout_indent(icon)
+            right = CALLOUT_PAD
+        }
+        _ => left += INDENT_W
+    }
+    .Some(Nest {
+        x: nest.x + left, width: std.num.max(nest.width - left - right, 1.0), ink: if block.color.is_some() { block.color } else { nest.ink }
+        bullets: if block.kind is .Bulleted { nest.bullets + 1 } else { nest.bullets }
+        numbers: if block.kind is .Numbered { nest.numbers + 1 } else { nest.numbers }
+    })
+}
+
+/// About how tall the block is, without setting its text in lines.
+pub fn Blocks.estimate(b: Blocks, w: core.Workspace, id: core.BlockId, nest: Nest, with_children: bool) -> f32 {
+    let .Some(block) = w.blocks.get_view(id) else { return 0.0 }
+    let m = metrics_of(block.kind)
+    // An average character is half as wide as its size.
+    let length = block.text.text.len().to_f32() * m.size * 0.5
+    let own = match block.kind {
+        .Columns | .Column(_) => 0.0
+        .Divider => 9.0
+        .Code(_) => std.num.max(std.f32.ceil(length / std.num.max(nest.width - 2.0 * CODE_PAD, 1.0)), std.text.count(block.text.text, "\n").to_f32() + 1.0) * m.line + 52.0
+        .Bookmark { .. } => 84.0
+        .Callout(_) => std.num.max(std.f32.ceil(length / std.num.max(nest.width - 64.0, 1.0)), 1.0) * m.line + 2.0 * CALLOUT_PAD
+        .Image(_) => 48.0
+        _ => std.num.max(std.f32.ceil(length / std.num.max(nest.width, 1.0)), 1.0) * m.line
+    }
+    let total = m.top + own + m.bottom
+    if !with_children { return total }
+    let .Some(inside) = b.nest_inside(block, nest) else { return total }
+    let children = b.below(.Some(id))
+    let widths: Option<Vec<f32>> = if block.kind is .Columns { column_widths(w, children, nest.width) } else { .None }
+    let tallest: f32 = 0.0
+    for i in 0..children.len() {
+        if widths is .Some(each) { tallest = std.num.max(tallest, b.estimate(w, children[i], Nest { width: each[i], ..nest }, true)) }
+        else { total += b.estimate(w, children[i], if block.kind is .Columns { nest } else { inside }, true) }
+    }
+    total + tallest
+}
+
+/// The width of each column side by side, or `.None` if they don't fit.
+pub fn column_widths(w: core.Workspace, columns: [core.BlockId], width: f32) -> Option<Vec<f32>> {
+    let ratios: Vec<f64> = []
+    let total: f64 = 0.0
+    for id in columns {
+        let ratio = if w.blocks.get_view(id) is .Some(c) && c.kind is .Column(r) { r } else { 1.0 }
+        ratios.push(ratio)
+        total += ratio
+    }
+    let room = width - COLUMN_GAP * (std.num.max(columns.len(), 1) - 1).to_f32()
+    let widths = [room * (r / total).to_f32() for r in ratios]
+    for each in widths { if !(each >= COLUMN_MIN_W) { return .None } }
+    .Some(widths)
+}
+
+/// Adds the block to `out` with its top at `y`, and returns where it ends.
+pub fn Blocks.place(b: Blocks, w: core.Workspace, id: core.BlockId, nest: Nest, y: f32, with_children: bool, mut fonts: Fonts, mut out: RowLayout) -> f32 needs { ui.WindowHost } {
+    let .Some(block) = w.blocks.get_view(id) else { return y }
+    let p = b.palette
+    let m = metrics_of(block.kind)
+    let ink = if (if block.color.is_some() { block.color } else { nest.ink }) is .Some(c) { p.ink(c) } else { p.text }
+    let pad = if block.background.is_some() { TINT_PAD } else { 0.0 }
+    let (x, width) = (nest.x + pad, std.num.max(nest.width - 2.0 * pad, 1.0))
+    let first_shape = out.shapes.len()
+    let behind: Option<ui.Color> = if block.background is .Some(c) { .Some(p.tint(c)) } else if block.kind is .Callout(_) { .Some(p.surface) } else { .None }
+    // Its height is known at the end, but it's drawn below the rest.
+    if behind is .Some(fill) { out.shapes.push(Shape { at: ui.Rect.zero(), fill, radius: 4.0 }) }
+    let look = Look { face: fonts.face(b.font, m.bold, false), size: m.size, color: ink }
+    let top = y + m.top
+    let middle = top + m.line / 2.0
+    let end = match block.kind {
+        .Paragraph | .Heading1 | .Heading2 | .Heading3 => b.place_text(w, block, look, m, x, top, width, mut fonts, mut out)
+        .Bulleted => {
+            // In turns, as Notion does: a disc, a circle and a square.
+            let at = ui.Rect.new(x + 9.0, middle - 3.0, 6.0, 6.0)
+            out.shapes.push(match nest.bullets % 3 {
+                0 => Shape { at, fill: ink, radius: 3.0 }
+                1 => Shape { at, fill: ui.Color.clear(), radius: 3.0, border: .Some(ink) }
+                _ => Shape { at: ui.Rect.new(x + 9.5, middle - 2.5, 5.0, 5.0), fill: ink }
+            })
+            b.place_text(w, block, look, m, x + INDENT_W, top, width - INDENT_W, mut fonts, mut out)
+        }
+        .Numbered => {
+            let number = number_text(b.number_of(w, block), nest.numbers)
+            let label = one_line(number, look, m.line, 200.0, mut fonts)
+            // A long number grows to the left, so that the texts stay aligned.
+            let left = x + std.num.max(INDENT_W - 5.0 - label.runs(fonts)[0].width, -x)
+            out.labels.push(Text { x: left, y: top, width: INDENT_W, layout: move label })
+            b.place_text(w, block, look, m, x + INDENT_W, top, width - INDENT_W, mut fonts, mut out)
+        }
+        .Todo(checked) => {
+            let at = ui.Rect.new(x + 3.0, middle - 8.0, 16.0, 16.0)
+            if checked {
+                out.shapes.push(Shape { at, fill: p.accent, radius: 3.0 })
+                out.icons.push(Icon { x: at.x, y: at.y, size: 16.0, drawing: .Check, color: ui.Color.srgb(255, 255, 255, 1.0) })
+            } else {
+                out.shapes.push(Shape { at, fill: ui.Color.clear(), radius: 3.0, border: .Some(p.muted) })
+            }
+            let shown = if checked { Look { color: p.muted, strike: true, ..look } } else { look }
+            b.place_text(w, block, shown, m, x + INDENT_W, top, width - INDENT_W, mut fonts, mut out)
+        }
+        .Toggle => {
+            let open = b.open.contains(id)
+            out.icons.push(Icon { x: x + 1.0, y: middle - 10.0, size: 20.0, drawing: if open { .Open } else { .Closed }, color: ink })
+            let label = if open { "Recolher" } else { "Expandir" }
+            out.buttons.push(Button { at: ui.Rect.new(x + 1.0, middle - 10.0, 20.0, 20.0), label, msg: .ToggleBlock(id) })
+            let bottom = b.place_text(w, block, look, m, x + INDENT_W, top, width - INDENT_W, mut fonts, mut out)
+            if open && !b.children.contains(.Some(id)) {
+                let empty = one_line("Toggle vazio", Look { color: p.muted, ..look }, m.line, width - INDENT_W, mut fonts)
+                out.labels.push(Text { x: x + INDENT_W, y: bottom + 4.0, width: width - INDENT_W, layout: move empty })
+                bottom + 4.0 + m.line
+            } else { bottom }
+        }
+        .Quote => b.place_text(w, block, look, m, x + 17.0, top, width - 17.0, mut fonts, mut out)
+        .Callout(icon) => {
+            if icon.is_some() {
+                let at = ui.Rect.new(nest.x + CALLOUT_PAD + 1.0, middle + CALLOUT_PAD - 9.0, 18.0, 18.0)
+                out.shapes.push(Shape { at, fill: p.border, radius: 9.0 })
+            }
+            let left = callout_indent(icon)
+            b.place_text(w, block, look, m, nest.x + left, top + CALLOUT_PAD, nest.width - left - CALLOUT_PAD, mut fonts, mut out)
+        }
+        .Code(language) => {
+            let box = out.shapes.len()
+            out.shapes.push(Shape { at: ui.Rect.zero(), fill: p.surface, radius: 4.0 })
+            let room = width - 2.0 * CODE_PAD
+            let name = Look { face: fonts.face(.Sans, false, false), size: 12.0, color: p.muted }
+            let label = one_line(if language.trim().is_empty() { "Texto simples" } else { language.clone() }, name, 16.0, room, mut fonts)
+            out.labels.push(Text { x: x + CODE_PAD, y: top + 10.0, width: room, layout: move label })
+            let code = Look { face: fonts.face(.Mono, false, false), ..look }
+            let bottom = b.place_text(w, block, code, m, x + CODE_PAD, top + 34.0, room, mut fonts, mut out) + CODE_PAD
+            out.shapes[box].at = ui.Rect.new(x, top, width, bottom - top)
+            bottom
+        }
+        .Divider => {
+            out.shapes.push(Shape { at: ui.Rect.new(x, top + 4.0, width, 1.0), fill: p.border })
+            top + 9.0
+        }
+        .Columns | .Column(_) => top
+        .Image(_) => {
+            let bottom = place_stand_in(.Image, "Imagem", p.muted, p, x, top, width, mut fonts, mut out)
+            if block.text.text.is_empty() { bottom } else { b.place_text(w, block, Look { color: p.muted, ..look }, m, x, bottom + 6.0, width, mut fonts, mut out) }
+        }
+        .Bookmark { url, title, description, .. } => {
+            let box = out.shapes.len()
+            out.shapes.push(Shape { at: ui.Rect.zero(), fill: ui.Color.clear(), radius: 4.0, border: .Some(p.border) })
+            let (left, room, bottom) = (x + 14.0, width - 28.0, top + 12.0)
+            let sans = fonts.face(.Sans, false, false)
+            let name = if title.trim().is_empty() { url.clone() } else { title.clone() }
+            for (text, size, line, color, lines) in [(name, 14.0f32, 20.0f32, ink, 1u16), (description.clone(), 12.0, 17.0, p.muted, 2), (url.clone(), 12.0, 20.0, ink, 1)] {
+                if text.trim().is_empty() { continue }
+                let layout = TextLayout { line_height: line }
+                let part = Look { face: sans, size, color }
+                layout.push(text, part)
+                layout.lay_out(room, part, mut fonts, lines)
+                let height = layout.height
+                out.texts.push(Text { x: left, y: bottom, width: room, layout: move layout })
+                bottom += height + 2.0
+            }
+            let at = ui.Rect.new(x, top, width, bottom + 10.0 - top)
+            out.shapes[box].at = at
+            if external_address(url).is_some() { out.buttons.push(Button { at, label: "Abrir no navegador: $url", msg: .OpenBookmark(id) }) }
+            at.y + at.h
+        }
+        .PageLink(page) | .Subpage(page) => {
+            let opens = can_open(w, page)
+            let color = if opens { ink } else { p.muted }
+            out.icons.push(Icon { x: x + 3.0, y: middle - 8.5, size: 17.0, drawing: .Page, color: p.muted })
+            let layout = TextLayout { line_height: m.line }
+            let title = Look { face: if opens && b.font == .Sans { ui.FACE_MEDIUM } else { look.face }, color, underline: opens, ..look }
+            layout.push(page_name(w, page, block.text.text), title)
+            if missing_note(w, page) is .Some(note) { layout.push(note, title) }
+            layout.lay_out(width - INDENT_W, title, mut fonts)
+            let bottom = top + layout.height
+            if opens {
+                out.buttons.push(Button { at: ui.Rect.new(x, top - 2.0, width, layout.height + 4.0), label: page_name(w, page, ""), msg: .OpenPage(page) })
+            }
+            out.texts.push(Text { x: x + INDENT_W, y: top, width: width - INDENT_W, layout: move layout })
+            bottom
+        }
+        .Database { database, .. } => {
+            let name = "Database não encontrado"
+            if w.databases.get_view(database) is .Some(d) {
+                let title = if d.title.trim().is_empty() { "Sem título" } else { d.title.clone() }
+                name = "Database: $title${if d.deleted_at.is_some() || w.in_trash(d.page) { " (na lixeira)" } else { "" }}"
+            }
+            place_stand_in(.Database, name, p.muted, p, x, top, width, mut fonts, mut out)
+        }
+    }
+    if with_children && b.nest_inside(block, nest) is .Some(inside) {
+        let children = b.below(.Some(id))
+        let widths: Option<Vec<f32>> = if block.kind is .Columns { column_widths(w, children, width) } else { .None }
+        if widths is .Some(each) {
+            let (left, tallest) = (x, end)
+            for i in 0..children.len() {
+                let column = Nest { x: left, width: each[i], ..inside }
+                tallest = std.num.max(tallest, b.place(w, children[i], column, end, true, mut fonts, mut out))
+                left += each[i] + COLUMN_GAP
+            }
+            end = tallest
+        } else {
+            let place = if block.kind is .Columns { Nest { x, width, ..inside } } else { inside }
+            for child in children { end = b.place(w, child, place, end, true, mut fonts, mut out) }
+        }
+    }
+    if block.kind is .Callout(_) { end += CALLOUT_PAD }
+    if block.kind is .Quote { out.shapes.push(Shape { at: ui.Rect.new(x, top, 3.0, end - top), fill: ink }) }
+    if behind.is_some() {
+        let from = if block.kind is .Callout(_) { top } else { std.num.max(top - 3.0, y) }
+        let to = if block.kind is .Callout(_) { end } else { end + 3.0 }
+        out.shapes[first_shape].at = ui.Rect.new(nest.x, from, nest.width, to - from)
+        // The space between a column and what is below it is outside its background.
+        if block.kind is .Column(_) { end += 3.0 }
+    }
+    end + m.bottom
+}
+
+/// Adds the block's own text, and returns where it ends.
+priv fn Blocks.place_text(b: Blocks, w: core.Workspace, block: core.Block, look: Look, m: Metrics, x: f32, y: f32, width: f32, mut fonts: Fonts, mut out: RowLayout) -> f32 needs { ui.WindowHost } {
+    let text = block.text.text
+    let tones: Vec<(u64, u64, ui.Color)> = if block.kind is .Code(language) { code_colors(text, language, b.palette) } else { [] }
+    let mentions = [mark.clone() for mark in block.text.marks if mark.style is .Mention(_)]
+    let cuts: Vec<u64> = [0, text.len()]
+    for mark in block.text.marks {
+        cuts.push(mark.start)
+        cuts.push(mark.end)
+    }
+    for (start, end, _) in tones {
+        cuts.push(start)
+        cuts.push(end)
+    }
+    cuts.sort()
+    let layout = TextLayout { line_height: m.line }
+    let tone: u64 = 0
+    let done: u64 = 0
+    for i in 1..cuts.len() {
+        let (start, end) = (cuts[i - 1], cuts[i])
+        if start == end || start < done { continue }
+        while tone < tones.len() && tones[tone].1 <= start { tone += 1 }
+        let base = if tone < tones.len() && tones[tone].0 <= start { Look { color: tones[tone].2, ..look } } else { look }
+        let styled = b.look_at(block, start, base, m.bold, fonts, mut out)
+        let mention: Option<core.PageId> = .None
+        for mark in mentions {
+            if mark.start <= start && start < mark.end && mark.style is .Mention(page) {
+                mention = .Some(page)
+                end = mark.end
+            }
+        }
+        if mention is .Some(page) {
+            let name = page_name(w, page, text[start..end].clone())
+            if missing_note(w, page) is .Some(note) {
+                layout.push_swapped("$name$note", end - start, Look { color: b.palette.muted, underline: false, link: .None, ..styled })
+            } else {
+                out.links.push(.Page(page))
+                layout.push_swapped(name, end - start, Look { underline: true, link: .Some(out.links.len() - 1), ..styled })
+            }
+        } else { layout.push(text[start..end], styled) }
+        done = end
+    }
+    layout.lay_out(width, look, mut fonts)
+    let bottom = y + layout.height
+    out.texts.push(Text { x, y, width, layout: move layout })
+    bottom
+}
+
+/// How the text of the block looks at the byte `at`.
+priv fn Blocks.look_at(b: Blocks, block: core.Block, at: u64, base: Look, bold: bool, fonts: Fonts, mut out: RowLayout) -> Look {
+    let look = base
+    let font = if block.kind is .Code(_) { core.Font.Mono } else { b.font }
+    let (heavy, italic, code) = (bold, false, false)
+    let ink: Option<core.Color> = .None
+    for mark in block.text.marks {
+        if at < mark.start || at >= mark.end { continue }
+        match mark.style {
+            .Bold => heavy = true
+            .Italic => italic = true
+            .Underline => look.underline = true
+            .Strike => look.strike = true
+            .Code => code = true
+            .Link(url) => {
+                out.links.push(.Url(url.clone()))
+                look.link = .Some(out.links.len() - 1)
+                look.underline = true
+            }
+            .Color(color) => ink = .Some(color)
+            .Background(color) => look.behind = .Some(b.palette.tint(color))
+            .Mention(_) => {}
+        }
+    }
+    if code && !(block.kind is .Code(_)) {
+        font = .Mono
+        look.size = base.size * 0.875
+        look.color = b.palette.ink(.Red)
+        if look.behind.is_none() { look.behind = .Some(b.palette.tint(.Gray)) }
+    } else if look.link.is_some() && block.color.is_none() { look.color = b.palette.muted }
+    if ink is .Some(color) { look.color = b.palette.ink(color) }
+    look.face = fonts.face(font, heavy, italic)
+    look
+}
+
+/// A box in the place of content that the app doesn't show yet.
+pub fn place_stand_in(drawing: Drawing, name: str, color: ui.Color, p: Palette, x: f32, y: f32, width: f32, mut fonts: Fonts, mut out: RowLayout) -> f32 needs { ui.WindowHost } {
+    out.shapes.push(Shape { at: ui.Rect.new(x, y, width, 40.0), fill: p.surface, radius: 4.0 })
+    out.icons.push(Icon { x: x + 12.0, y: y + 11.5, size: 17.0, drawing, color })
+    let label = one_line(name, Look { face: fonts.face(.Sans, false, false), size: 14.0, color }, 20.0, width - 48.0, mut fonts)
+    out.texts.push(Text { x: x + 36.0, y: y + 10.0, width: width - 48.0, layout: move label })
+    y + 40.0
+}
+
+priv fn one_line(text: str, look: Look, line_height: f32, width: f32, mut fonts: Fonts) -> TextLayout needs { ui.WindowHost } {
+    let layout = TextLayout { line_height }
+    layout.push(text, look)
+    layout.lay_out(width, look, mut fonts, 1)
+    layout
+}
+
+/// The current title of the page. `written` is what the text says, for a page that is gone.
+priv fn page_name(w: core.Workspace, page: core.PageId, written: str) -> str {
+    if w.pages.get_view(page) is .Some(p) { return title_of(p) }
+    if written.trim().is_empty() { "Página" } else { written.clone() }
+}
+
+/// Why the page can't be opened.
+priv fn missing_note(w: core.Workspace, page: core.PageId) -> Option<str> {
+    if !w.pages.contains(page) { .Some(" (não encontrada)") } else if w.in_trash(page) { .Some(" (na lixeira)") } else { .None }
+}
+
+/// The position of the block among the numbered ones right before it.
+priv fn Blocks.number_of(b: Blocks, w: core.Workspace, block: core.Block) -> u64 {
+    let number: u64 = 0
+    for id in b.below(block.parent) {
+        number = if w.blocks.get_view(id) is .Some(s) && s.kind is .Numbered { number + 1 } else { 0 }
+        if id == block.id { break }
+    }
+    number
+}
+
+/// `3.`, `c.` or `iii.`, in turns for each list inside another.
+pub fn number_text(number: u64, depth: u64) -> str {
+    let text: str = ""
+    let left = number
+    match depth % 3 {
+        0 => text = "$number"
+        1 => while left > 0 {
+            let letter = (left - 1) % 26
+            text = "${"abcdefghijklmnopqrstuvwxyz"[letter..letter + 1]}$text"
+            left = (left - 1) / 26
+        }
+        _ => for (value, digits) in [
+            (1000u64, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")
+        ] {
+            while left >= value {
+                text.push(digits)
+                left -= value
+            }
+        }
+    }
+    "$text."
+}
+
+/// Which bytes of the code have a color of their own.
+priv fn code_colors(code: str, language: str, p: Palette) -> Vec<(u64, u64, ui.Color)> {
+    // `syntax` has rules for the words, strings and comments that languages like these have in common.
+    let common: Vec<str> = ["java", "go", "c#", "php", "ruby", "scala", "groovy", "dart", "r", "perl", "lua", "docker", "makefile"]
+    let name = std.text.ascii_lower_str(language.trim())
+    let lexer = syntax.start(if common.contains(name) { "generic" } else { name })
+    let found: Vec<(u64, u64, ui.Color)> = []
+    let spans: Vec<syntax.Span> = []
+    let start: u64 = 0
+    for line in code.split("\n") {
+        syntax.lex_line(mut lexer, line, mut spans)
+        for s in spans {
+            let color: Option<core.Color> = match s.tone {
+                .Keyword => .Some(.Purple)
+                .StringLit | .Addition => .Some(.Green)
+                .Comment => .Some(.Gray)
+                .Number | .Constant => .Some(.Orange)
+                .Type => .Some(.Teal)
+                .Function | .Info => .Some(.Blue)
+                .Property => .Some(.Brown)
+                .Deletion => .Some(.Red)
+                .Plain | .Space | .Parameter | .Variable | .Operator | .Punctuation => .None
+            }
+            if color is .Some(c) { found.push((start + s.start, start + s.end, p.ink(c))) }
+        }
+        start += line.len() + 1
+    }
+    found
+}
