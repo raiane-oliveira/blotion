@@ -64,9 +64,9 @@ test "clicks and shortcuts open pages, expand the tree and change favorites" {
             assert s.navigation.current == .Some(page_id(1))
             send(mut w, mut s, .Activate { id: main.child("favorite") })
             assert s.favorites == [page_id(1)] && favorite_pages(Session.open(DB)?.workspace) == [page_id(1)]
-            send(mut w, mut s, .Key { key: .Char('z'), mods: ui.Mods { ctrl: true } })
+            send(mut w, mut s, .Key { key: .Char('z'), mods: ui.Mods { cmd: true } })
             assert s.favorites == []
-            send(mut w, mut s, .Key { key: .Char('z'), mods: ui.Mods { ctrl: true, shift: true } })
+            send(mut w, mut s, .Key { key: .Char('z'), mods: ui.Mods { cmd: true, shift: true } })
             send(mut w, mut s, .Activate { id: main.child("forward") })
             send(mut w, mut s, .Activate { id: sidebar.child("favorites").child(page_id(1).uuid.text()) })
             assert s.navigation.current == .Some(page_id(1))

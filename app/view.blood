@@ -33,8 +33,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         draw_closing(s, p, mut v)
         v.key(.Left, ui.Mods { opt: true }, .Back)
         v.key(.Right, ui.Mods { opt: true }, .Forward)
-        v.key(.Char('z'), ui.Mods { ctrl: true }, .Undo)
-        v.key(.Char('z'), ui.Mods { ctrl: true, shift: true }, .Redo)
+        // On Linux, `ui` gives Ctrl as `cmd`.
+        v.key(.Char('z'), ui.Mods { cmd: true }, .Undo)
+        v.key(.Char('z'), ui.Mods { cmd: true, shift: true }, .Redo)
     }
 }
 
